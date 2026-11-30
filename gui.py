@@ -1729,8 +1729,10 @@ class App:
                         '被剔除板块数（站上60日线）', floor_zero=True, area=True)
 
     def _redraw_charts(self, event=None):
-        """指数子选项卡内两张折线图：创新高/新低数量（红/绿）+ 基差"""
-        if self.cur_src == SRC_BLOCK:
+        """指数子选项卡内两张折线图：创新高/新低数量（红/绿）+ 基差。
+        仅指数源使用 high/low/basis 日结构；板块/大盘/两融各有独立重绘函数，
+        误入时会因 d['high'] 键不存在抛 KeyError，故在入口按数据源隔离。"""
+        if self.cur_src != SRC_INDEX:
             return
         view = self._current_view()
         if 'chart1' not in view or 'chart2' not in view:

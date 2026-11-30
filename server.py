@@ -100,11 +100,15 @@ INDEXES = {
 }
 
 # K线拉取起点（需早于统计起点至少20个交易日，作新高/新低基准）
-START_BENCH = datetime(2026, 2, 20, tzinfo=TZ)
-# 统计区间起点
-TARGET_FROM = '2026-04-07'
+START_BENCH = datetime(2023, 11, 27, tzinfo=TZ)
+# 统一统计区间起点（指数新高/新低、基差、板块、大盘、两融共用）
+TARGET_FROM = '2024-01-01'
 # 大盘问财回填连续失败熔断阈值：THS/问财不可用时立即中止本轮，避免空转上百个日期
 MARKET_MAX_CONSEC_FAIL = 3
+# 成分股缓存落后最新交易日达到该交易日数时，视为长期停牌/终止上市，
+# 后台增量刷新不再每日重试（thsdk 对此类标的历史接口持续 30s 超时，
+# 重试只会空等并占用网络锁）；手动 force 刷新不受此限。
+STALE_SKIP_TRADE_DAYS = 20
 
 # 每日基差：基差 = 现货收盘 - 期货全合约持仓量加权价
 # 中证2000(932000)页展示中证1000(IM)的基差；000016->IH, 000300->IF
@@ -117,7 +121,7 @@ _BASIS_READY_FIX_KEY = 'basis_ready_fix_v1'
 
 # 程序版本：修改代码后须重新打包，并以窗口标题/日志中的版本号核对实际运行程序，
 # 避免"源码已修复、仍在跑旧 exe"的部署错位（曾让基差错误长时间未被修复）。
-APP_VERSION = 'v1.5.1'
+APP_VERSION = 'v1.5.4'
 
 
 def to_ths(code):
@@ -232,6 +236,12 @@ def init_db():
                 "date TEXT PRIMARY KEY, vol REAL, ts REAL)")
     con.execute("CREATE TABLE IF NOT EXISTS margin_daily("
                 "date TEXT PRIMARY KEY, sh REAL, sz REAL, bj REAL, total REAL, ts REAL)")
+    # 后复权收盘价（thsdk adjust='backward'）：仅用于新高/新低判定，消除除权除息
+    # 造成的假跳空（如 1 拆 3 在不复权口径下当天 -66.9% 会误判 20 日新低）。
+    # 只存收盘价：判定逻辑只比较收盘；界面展示的真实价格仍读 klines 不复权数据。
+    con.execute("CREATE TABLE IF NOT EXISTS klines_adj("
+                "code TEXT, date TEXT, close REAL, ts REAL,"
+                "PRIMARY KEY(code, date))")
     con.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
     # 旧库迁移：给 basis_series 补上"就绪证据"列 n/ref（写当日基差行时记录
     # 参与合约数/期望合约数）。basis_needs_refresh 依此做质量校验：失真中间态
@@ -242,6 +252,33 @@ def init_db():
         except Exception:
             pass  # 已存在
     con.commit()
+    # 统计起点前移（如 2026-04-07 -> 2024-01-01）后，旧 K 线缓存只含旧起点之后
+    # 的行情，更早历史缺失；这里用 meta 记录当前拉取起点，变更时清空一次缓存，
+    # 由启动预加载按新起点全量重拉（否则 ensure_fresh 命中缓存永远不会补历史）。
+    _bench_key = START_BENCH.strftime('%Y-%m-%d')
+    _bench_row = con.execute("SELECT value FROM meta WHERE key='klines_bench'").fetchone()
+    if not _bench_row or _bench_row[0] != _bench_key:
+        _n_del = con.execute("DELETE FROM klines").rowcount
+        # 后复权缓存必须同步清空：ensure_adj 只比较"末日是否落后"，旧区间的
+        # adj 数据末日并不落后（甚至有当日实时 bar），会判定为已覆盖而不重拉，
+        # 导致复权口径静默回退且无自愈路径（见 _aggregate_highlow 全覆盖判定）。
+        _n_adj = con.execute("DELETE FROM klines_adj").rowcount
+        con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('klines_bench',?)",
+                    (_bench_key,))
+        con.commit()
+        print(f'[data] K线拉取起点更新为 {_bench_key}，清理旧缓存 {_n_del} 只/'
+              f'后复权 {_n_adj} 行并全量重拉', flush=True)
+    # 基差历史回补：统计起点前移后，旧库基差只覆盖旧区间；用 meta 记录期望
+    # 起点，变更时清空一次 basis_series，由渲染/后台按新起点重新计算落库。
+    _basis_row = con.execute("SELECT value FROM meta WHERE key='basis_from'").fetchone()
+    if not _basis_row or _basis_row[0] != TARGET_FROM:
+        _bn = con.execute("DELETE FROM basis_series").rowcount
+        con.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('basis_from',?)",
+                    (TARGET_FROM,))
+        con.commit()
+        if _bn:
+            print(f'[data] 统计起点更新为 {TARGET_FROM}，清理基差缓存 {_bn} 行并重拉',
+                  flush=True)
     con.close()
     # 一次性清理：旧口径落库的最新交易日基差可能失真（部分合约未出数据即加权），
     # 会被判定为"已覆盖 T"而永不重算，这里清掉后由自动更新重新按新口径补。
@@ -463,6 +500,170 @@ def _bulk_merge_cache(items):
                 _RAW_CACHE[c] = r
 
 
+# ---- 后复权收盘价（仅用于新高/新低判定，消除除权除息假跳空）----
+def _bulk_save_adj(items):
+    """批量写 klines_adj：items=[(code, [(date, close), ...])]，UPSERT 语义。"""
+    if not items:
+        return
+    now = time.time()
+    con = sqlite3.connect(DB)
+    con.execute('PRAGMA busy_timeout=5000')
+    con.executemany(
+        "INSERT OR REPLACE INTO klines_adj(code,date,close,ts) VALUES(?,?,?,?)",
+        [(c, d, float(v), now) for c, seq in items for d, v in seq])
+    con.commit()
+    con.close()
+
+
+def load_adj_map(codes=None):
+    """读后复权收盘缓存，返回 {code: {date: close}}。codes=None 读全表。"""
+    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    try:
+        if codes is not None:
+            # 注意：空列表也走此分支直接返回空映射，避免误触下方全表扫描
+            out = {c: {} for c in codes}
+            # SQLite 变量上限 999，分片查询
+            for i in range(0, len(codes), 900):
+                part = codes[i:i + 900]
+                qmarks = ','.join('?' * len(part))
+                for c, d, v in con.execute(
+                        f"SELECT code,date,close FROM klines_adj WHERE code IN ({qmarks})",
+                        part):
+                    if c in out:
+                        out[c][d] = v
+            return out
+        out = {}
+        for c, d, v in con.execute("SELECT code,date,close FROM klines_adj"):
+            out.setdefault(c, {})[d] = v
+        return out
+    finally:
+        con.close()
+
+
+def pull_adj_chunk(chunk, gap=0.02):
+    """串行拉取一批股票的后复权日K（单 THS 长连接复用，骨架同 pull_chunk）。
+    返回 {code: [(date, close), ...]}；失败的票不进结果，由外层重试/放弃。"""
+    from thsdk import THS
+    results = {}
+    n = len(chunk)
+
+    def _fetch(ths, code):
+        end = datetime.now(TZ) + timedelta(days=1)
+        resp = ths.klines(code, interval='day', start_time=START_BENCH,
+                          end_time=end, adjust='backward')
+        if resp and resp.df is not None and not resp.df.empty:
+            df = resp.df.reset_index()
+            df['时间'] = pd.to_datetime(df['时间']).dt.strftime('%Y-%m-%d')
+            return list(zip(df['时间'].astype(str),
+                            pd.to_numeric(df['收盘价'], errors='coerce')))
+        return None
+
+    i = 0
+    consec_fail = 0
+    ths = None
+    with _THS_LOCK:
+        try:
+            while i < n:
+                if ths is None or consec_fail >= 5:
+                    if ths is not None:
+                        try:
+                            ths.disconnect()
+                        except Exception:
+                            pass
+                        ths = None
+                    ths = THS()
+                    try:
+                        ths.connect()
+                    except Exception:
+                        ths = None
+                        time.sleep(1.0)
+                        continue
+                    consec_fail = 0
+                code, name = chunk[i]
+                ok = False
+                for attempt in range(3):
+                    try:
+                        seq = _fetch(ths, code)
+                        if seq:
+                            # 丢弃源端异常价（NaN），避免污染比较
+                            results[code] = [(d, float(v)) for d, v in seq
+                                             if pd.notna(v)]
+                            ok = True
+                            break
+                    except Exception as e:
+                        _dbg(f'klines_adj {code}({name}) attempt{attempt} '
+                             f'ERR {type(e).__name__}: {e}')
+                        time.sleep(0.4 * (attempt + 1))
+                if ok:
+                    consec_fail = 0
+                else:
+                    consec_fail += 1
+                    _dbg(f'klines_adj {code}({name}) FAILED (consec={consec_fail})')
+                i += 1
+                time.sleep(gap)
+        finally:
+            if ths is not None:
+                try:
+                    ths.disconnect()
+                except Exception:
+                    pass
+    _dbg(f'pull_adj_chunk done ok={len(results)}/{n}')
+    return results
+
+
+def ensure_adj(cons, rows_map, all_days=None, progress_cb=None, force=False):
+    """确保后复权缓存覆盖每只成分股的不复权K线区间，返回 {code: {date: close}}。
+    - 仅对 adj 落后于不复权缓存最后日期的票联网；失败票静默跳过，
+      计算层对其回退不复权口径（见 _aggregate_highlow）。
+    - 盘中 thsdk 会返回当日实时 bar，adj 末日可能领先不复权缓存一天：
+      领先不重拉（当日 bar 尚未进入 klines，计算不会读取），当日收盘后由
+      后台增量的 adj 同步 UPSERT 为收盘价，故这里只判"落后"不判"相等"。
+    - 长期停牌/终止上市股（落后 >= STALE_SKIP_TRADE_DAYS）不联网，thsdk 对其
+      历史接口持续超时，重试只是空等并占用网络锁；force 手动刷新旁路此规则。"""
+    codes = [c for c, _ in cons]
+    adj_map = load_adj_map(codes)
+    con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    latest_of = dict(con.execute("SELECT code, MAX(date) FROM klines_adj GROUP BY code"))
+    con.close()
+    todo = []
+    for code, name in cons:
+        rows = rows_map.get(code)
+        if not rows:
+            continue
+        if not force and all_days is not None:
+            stale_gap = len(all_days) - bisect.bisect_right(all_days, rows[-1]['时间'])
+            if stale_gap >= STALE_SKIP_TRADE_DAYS:
+                continue
+        # ISO 日期字符串可直接字典序比较；or '' 兜底 adj 无记录（None）的情况
+        if force or (latest_of.get(code) or '') < rows[-1]['时间']:
+            todo.append((code, name))
+    if not todo:
+        return adj_map
+
+    CHUNK = 200
+    with _NET_LOCK:  # 与 klines 拉取/后台刷新互斥，避免并发争用 thsdk
+        for i in range(0, len(todo), CHUNK):
+            chunk = todo[i:i + CHUNK]
+            for attempt in range(2):
+                res = pull_adj_chunk(chunk)
+                failed = {c for c, _ in chunk if c not in res}
+                if res:
+                    _bulk_save_adj(list(res.items()))
+                    for c, seq in res.items():
+                        adj_map[c] = dict(seq)
+                if not failed:
+                    break
+                _dbg(f'ensure_adj retry {len(failed)} of chunk '
+                     f'[{i}:{i + CHUNK}] (attempt {attempt + 1})')
+                chunk = [c for c in chunk if c[0] in failed]
+            if failed:
+                _dbg(f'ensure_adj give up {len(failed)} codes: '
+                     f'{sorted(failed)[:10]}{"..." if len(failed) > 10 else ""}')
+            if progress_cb:
+                progress_cb(min(i + CHUNK, len(todo)), len(todo))
+    return adj_map
+
+
 def pull_chunk(chunk, workers=1, gap=0.02, count=-1):
     """串行拉取一批并复用单个 THS 长连接。
 
@@ -554,11 +755,25 @@ def ensure_fresh(cons, progress_cb=None, force=False):
         todo = list(cons)
     else:
         cache = load_all_cache()
+        raw = _load_raw_cache()
+        all_days = _market_trade_dates()
         for code, name in cons:
             if code in cache:
                 out[code] = cache[code]
-            else:
-                todo.append((code, name))
+                continue
+            old_rows = raw.get(code)
+            if old_rows and all_days:
+                # 库里有数据但未达渲染新鲜度：长期停牌/终止上市股（落后达
+                # STALE_SKIP_TRADE_DAYS 个交易日）不再联网重试——thsdk 对这类
+                # 标的历史接口持续 30s 超时（如已摘牌的信达证券），原逻辑每次
+                # 启动都空等两轮并占用网络锁；短期停牌不足阈值的仍正常补拉。
+                stale_gap = len(all_days) - bisect.bisect_right(
+                    all_days, old_rows[-1]['时间'])
+                if stale_gap >= STALE_SKIP_TRADE_DAYS:
+                    _dbg(f"ensure_fresh skip stale {code}({name}) "
+                         f"last={old_rows[-1]['时间']} gap={stale_gap}")
+                    continue
+            todo.append((code, name))
 
     if not todo:
         return out
@@ -678,6 +893,15 @@ def _bg_worker(gen, depth=0):
                             items.append((code, name_of.get(code, code), rows))
                         if items:
                             _bulk_merge_cache(items)  # 批量合并去重写库（一次连接+commit）
+                            # 同步维护后复权收盘：同一批票、同一网络段内补拉 backward。
+                            # 失败不阻塞主链路，下次 compute 的 ensure_adj 检测到落后会自愈。
+                            try:
+                                adj_res = pull_adj_chunk(
+                                    [(c, name_of.get(c, c)) for c in res])
+                                if adj_res:
+                                    _bulk_save_adj(list(adj_res.items()))
+                            except Exception as e:
+                                _dbg(f'[bg] adj refresh ERR {type(e).__name__}: {e}')
                         if not failed:
                             break
                         _dbg(f'[bg] retry {len(failed)} failed of chunk '
@@ -1182,11 +1406,15 @@ def refresh_all_basis(codes=None, min_interval=600):
     return out
 
 
-def _aggregate_highlow(rows_map):
+def _aggregate_highlow(rows_map, adj_map=None):
     """事件化聚合新高/新低：每只股票只记录实际发生事件的日期，再按日期归并。
     逻辑与原实现逐日一致：close > 前20日最高(不含当日) 记 high，< 前20日最低记 low。
     返回 {day: {'high': [code...], 'low': [code...]}}，含全部交易日键（无事件日为空列表），
     替代原 O(交易日×股数) 全量扫描（如中证2000：2000股 × 98日 → 大量纯空判断）。
+
+    复权口径：adj_map={code: {date: 后复权收盘}} 覆盖某票全部日期时，该票改用
+    后复权收盘判定，消除除权除息假跳空（如 1 拆 3 不复权当天 -66.9% 的假新低）；
+    覆盖不全（拉取失败/退市股）的票整体回退不复权，避免两口径混用产生新跳变。
 
     实现：逐股直接抽数组 + pandas rolling（向量化），不做 DataFrame 构造——
     原实现每只股票 pd.DataFrame(rows).set_index()（list-of-dicts 逐行解析），
@@ -1199,7 +1427,11 @@ def _aggregate_highlow(rows_map):
             ev[code] = ([], [])
             continue
         dates = [r['时间'] for r in rows]
-        closes = np.array([r['收盘价'] for r in rows], dtype=float)
+        adj = (adj_map or {}).get(code)
+        if adj and all(d in adj for d in dates):
+            closes = np.array([adj[d] for d in dates], dtype=float)
+        else:
+            closes = np.array([r['收盘价'] for r in rows], dtype=float)
         s = pd.Series(closes)
         prev_high = s.shift(1).rolling(20).max().to_numpy()
         prev_low = s.shift(1).rolling(20).min().to_numpy()
@@ -1226,8 +1458,13 @@ def compute(idx_code, progress_cb=None, force=False, on_latest=None, refresh_bas
     cons_map = dict(cons)
     rows_map = ensure_fresh(cons, progress_cb, force=force)
 
+    # 后复权收盘缓存（仅增量联网，失败票回退不复权），供新高/新低判定消除除权假跳空
+    trading_days = sorted({r['时间'] for rows in rows_map.values() for r in rows})
+    adj_map = ensure_adj(cons, rows_map, all_days=trading_days,
+                         progress_cb=progress_cb, force=force)
+
     # 事件化聚合：每只股票只记录发生新高/新低的日期，再按日期归并
-    stats = _aggregate_highlow(rows_map)
+    stats = _aggregate_highlow(rows_map, adj_map)
     all_days = sorted(stats)
 
     target_days = [d for d in all_days if d >= TARGET_FROM]
@@ -1258,8 +1495,16 @@ def compute(idx_code, progress_cb=None, force=False, on_latest=None, refresh_bas
     # 注意：基差快速路径采用渲染级（T-1）容忍，即使成分股已到T，基差缓存仍可能
     # 只覆盖到T-1；此时必须同样提交后台补T，否则最新交易日基差将一直显示'-'。
     if on_latest is not None and not force and not _in_bg_get():
-        todo_latest = [c for c, r in rows_map.items()
-                       if r and not cache_latest(r)]
+        todo_latest = []
+        for c, r in rows_map.items():
+            if not r or cache_latest(r):
+                continue
+            # 长期停牌/终止上市股（如被换股吸并摘牌的信达证券）最后 bar 长期
+            # 不前进，thsdk 拉取只会持续超时；落后超过阈值即不再每日后台重试。
+            stale_gap = len(all_days) - bisect.bisect_right(all_days, r[-1]['时间'])
+            if stale_gap >= STALE_SKIP_TRADE_DAYS:
+                continue
+            todo_latest.append(c)
         basis_stale = basis_map.get(_latest_trading_date()) is None
         if todo_latest or basis_stale:
             started = _bg_submit(idx_code, todo_latest, cons_map, on_latest)
@@ -1520,8 +1765,10 @@ def get_block_obv_daily(force=False):
 
     import akshare as ak  # 局部导入，避免启动变慢
     today = datetime.now(TZ)
-    # 拉足够长历史（约10个月），确保 TARGET_FROM 之前有 60 个以上交易日，60日均线从统计首日起即有值
-    start = (today - timedelta(days=300)).strftime('%Y%m%d')
+    # 拉足够长历史：确保 TARGET_FROM 之前有 60 个以上交易日，60日均线从统计首日起即有值
+    _from_d = datetime.strptime(TARGET_FROM, '%Y-%m-%d').replace(tzinfo=TZ)
+    start = min(today - timedelta(days=300),
+                _from_d - timedelta(days=100)).strftime('%Y%m%d')
     end = today.strftime('%Y%m%d')
     blocks = load_block_list()
     _dbg(f'get_block_obv_daily blocks={len(blocks)} latest={latest}')
@@ -1664,12 +1911,17 @@ def _query_market_day(ths, date_str):
         n_zt = len(df_zt)
         if lb_col is not None:
             lb_nums = pd.to_numeric(df_zt[lb_col], errors='coerce').tolist()
-            lb_strs = df_zt[lb_col].astype(str).tolist()
+            lb_strs = df_zt[lb_col].fillna('').astype(str).tolist()
         else:
             lb_nums = [float('nan')] * n_zt
             lb_strs = [''] * n_zt
-        types = df_zt[type_col].astype(str).tolist() if type_col is not None else [''] * n_zt
-        names = df_zt[name_col].astype(str).tolist() if name_col is not None else [''] * n_zt
+        # pandas 3.x 的字符串 dtype 保留缺失值为 NaN（不再转成 'nan'），直接
+        # astype(str) 后元素仍是 float，后续 in/startswith 会抛 TypeError；
+        # 先 fillna('') 再转字符串，缺失值统一为空串。
+        types = (df_zt[type_col].fillna('').astype(str).tolist()
+                 if type_col is not None else [''] * n_zt)
+        names = (df_zt[name_col].fillna('').astype(str).tolist()
+                 if name_col is not None else [''] * n_zt)
         for i in range(n_zt):
             if lb_col is not None and pd.notna(lb_nums[i]):
                 lb_days = int(lb_nums[i])
@@ -1933,8 +2185,12 @@ def get_market_daily(force=False, progress_cb=None):
 
     latest = _latest_trading_date()
     todo = []
-    # 快速路径判定：最新交易日已有缓存记录（含 valid=0 的节假日探测记录）即视为新鲜
-    if force or latest not in cached:
+    # 快速路径判定：最新交易日已有缓存记录（含 valid=0 的节假日探测记录）即视为新鲜；
+    # 另需缓存已覆盖统计起点附近（避免起点前移后旧缓存命中导致更早历史永不回填）。
+    _need_from = (datetime.strptime(TARGET_FROM, '%Y-%m-%d')
+                  + timedelta(days=10)).strftime('%Y-%m-%d')
+    history_gap = bool(cached) and min(cached) > _need_from
+    if force or latest not in cached or history_gap:
         dates = _market_trade_dates()
         if not dates:
             dates = sorted(d for d in cached if TARGET_FROM <= d <= latest)
@@ -2225,8 +2481,12 @@ def _sse_margin_range(start, end):
     return out
 
 
-_SZSE_MARGIN_URL = 'https://www.szse.cn/api/report/ShowReport/data'
-_SZSE_REFERER = 'https://www.szse.cn/disclosure/margin/margin/index.html'
+_SZSE_MARGIN_ENDPOINTS = (
+    ('https://www.szse.cn/api/report/ShowReport/data',
+     'https://www.szse.cn/disclosure/margin/margin/index.html'),
+    ('http://www.szse.cn/api/report/ShowReport/data',
+     'http://www.szse.cn/disclosure/margin/margin/index.html'),
+)
 
 
 def _szse_margin_day(date_compact):
@@ -2236,29 +2496,34 @@ def _szse_margin_day(date_compact):
     akshare 的实现对空响应直接抛 ValueError 且无重试，交易所偶发 SSL 断连时
     会被误判为"无数据"落库，使当日合计长期显示 "-"。
     接口字段 jrrzye 单位已是亿元（含千分位逗号）。
+    部分网络环境对 szse.cn 的 HTTPS 做 TLS 拦截（连接被直接重置），
+    同路径 HTTP 明文可正常返回，故每个协议各试两次，HTTPS 失败自动回退 HTTP。
     """
     import requests
     last = None
-    for attempt in range(3):
-        try:
-            r = requests.get(
-                _SZSE_MARGIN_URL,
-                params={'SHOWTYPE': 'JSON', 'CATALOGID': '1837_xxpl',
-                        'txtDate': date_compact, 'tab1PAGENO': '1',
-                        'random': str(time.time())},
-                headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                                       'AppleWebKit/537.36 Chrome/138.0.0.0',
-                         'Referer': _SZSE_REFERER},
-                timeout=20)
-            j = r.json()
-            rows = (j[0].get('data') or []) if j else []
-            if not rows:
-                return None          # 当日尚未发布（非异常，无需重试）
-            return round(float(str(rows[0]['jrrzye']).replace(',', '')), 4)
-        except Exception as e:
-            last = e
-            if attempt < 2:
-                time.sleep(0.6 * (attempt + 1))
+    for url, referer in _SZSE_MARGIN_ENDPOINTS:
+        for attempt in range(2):
+            try:
+                r = requests.get(
+                    url,
+                    params={'SHOWTYPE': 'JSON', 'CATALOGID': '1837_xxpl',
+                            'txtDate': date_compact, 'tab1PAGENO': '1',
+                            'random': str(time.time())},
+                    headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                                           'AppleWebKit/537.36 Chrome/138.0.0.0',
+                             'Referer': referer,
+                             'X-Requested-With': 'XMLHttpRequest'},
+                    timeout=20)
+                j = r.json()
+                rows = (j[0].get('data') or []) if j else []
+                if not rows:
+                    return None      # 当日尚未发布（非异常，无需重试或换协议）
+                return round(float(str(rows[0]['jrrzye']).replace(',', '')), 4)
+            except Exception as e:
+                last = e
+                time.sleep(0.5 * (attempt + 1))
+        _dbg(f'margin szse {date_compact} {url[:5]} 连接失败，切换协议: '
+             f'{type(last).__name__}')
     _dbg(f'margin szse {date_compact} ERR {type(last).__name__}: {last}')
     return None
 
