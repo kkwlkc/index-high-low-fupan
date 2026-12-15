@@ -21,12 +21,32 @@ if os.path.exists(_db):
 datas += collect_data_files('akshare')
 
 
+# 工程根目录即 spec 所在目录（PyInstaller 注入 SPECPATH）：
+# 计算核心已拆分为 core 包（server.py 只作兼容门面）、界面已拆分为 ui 包，
+# 把源码目录加入模块搜索路径，保证 `from core import ...` / `from ui.* import ...`
+# 在任意打包工作目录下都能被分析发现
+_PATHEX = [SPECPATH]
+
 a = Analysis(
     ['gui.py'],
-    pathex=[],
+    pathex=_PATHEX,
     binaries=[],
     datas=datas,
-    hiddenimports=[],
+    hiddenimports=[
+        # 显式列出 core / ui 子模块兜底，防止个别打包环境下未被静态分析收集
+        'core',
+        'core.config',
+        'core.db_cal',
+        'core.block_obv',
+        'core.market_wencai',
+        'core.margin',
+        'core.index_basis',
+        'ui',
+        'ui.theme',
+        'ui.charts',
+        'ui.tables',
+        'ui.ops_view',
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -41,7 +61,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='指数新高新低复盘',
+    name='复盘',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -60,5 +80,5 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='指数新高新低复盘',
+    name='复盘',
 )

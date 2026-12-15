@@ -9,7 +9,7 @@ rem  源码目录 -> PyInstaller 打包 -> 发布到 ..\运行版（保留运行
 rem ============================================================
 
 set "PY=C:\Users\11145\AppData\Local\Programs\Python\Python312\python.exe"
-set "APP_NAME=指数新高新低复盘"
+set "APP_NAME=复盘"
 if not exist "%PY%" set "PY=python"
 set "DIST=%~dp0dist"
 set "OUT=%~dp0..\运行版"

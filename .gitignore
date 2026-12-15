@@ -16,8 +16,13 @@ dist_*/
 复盘_*.log
 basis_debug.log
 复盘_ui.json
+复盘_评分记录.json
 
 # 系统文件
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# 云端静态导出产物 / gh-pages 本地发布目录（由 GitHub Actions 生成）
+public_data/
+publish/

@@ -9,14 +9,59 @@ AIGC:
     ReservedCode2: G4LGL+HrUlDyxde1tJqnpcJF9vxAMNmcQoW1J1etExAJSrmUq1Ytt3wo/P3CD6GW+AGsdZkfAjyhNjRXEWrwDalaYQZtdVgRH9aSDbQInFK4+LwONzNrUyGTB9AbIXu4eG05uImHhuIuzWv6r81RZML6X28iEhhRbFvi7HI/gLh+aB1GTfo3UsKReh4=
 ---
 
-# 指数新高新低复盘 - 工程目录说明
+# 复盘 - 工程目录说明
 
 ## 项目简介
 
-A股指数新高新低复盘桌面工具（Python + Tkinter）。每日自动更新三指数（上证50 / 沪深300 / 中证2000）新高新低统计、板块 OBV 强势、大盘情绪（涨停/跌停/连板/炸板等）与基差数据，并支持大盘明细查看涨停板等个股，帮助短线复盘、可视化看盘。
+A股复盘桌面工具（Python + Tkinter）。原「指数新高新低复盘」，v1.6.0 起更名为「复盘」。每日自动更新三指数（上证50 / 沪深300 / 中证2000）新高新低统计、板块 OBV 强势、大盘情绪（涨停/跌停/连板/炸板等）与基差数据，并支持大盘明细查看涨停板等个股；新增「操作」页签承载短线操作纪律（试错/投入仓位 + 市场环境 5 项评分），帮助短线复盘、可视化看盘。
 
 - 仓库：https://github.com/kkwlkc/index-high-low-fupan
 - 许可：MIT（见 `LICENSE`）
+
+## 版本 v1.6.4（更新说明）
+
+v1.6.3 性能优化的问题修复（接口、数据口径、表结构兼容不变）：
+
+1. **快照指纹改为个股级版本**：新增小表 `klines_ver(code, ver)`，`_bulk_save_cache` / `_bulk_merge_cache` / `_bulk_save_adj` 在同一事务里按涉及的 code 更新版本（保留 `meta.data_ver` 兼容旧逻辑，`init_db` 清 K 线时同步清空 `klines_ver`）；`get_codes_ver_sig(codes)` 按 900 个一批查该小表并计算 md5，`compute()` 指纹改为 `TARGET_FROM|bench|成分签名|本指数成分版本签名`——只给某个指数独有成分写数据不再连带作废其它指数快照。
+2. **深市首选协议并发防抖**：`_szse_margin_day` 函数开头把首选协议取到局部变量决定尝试顺序，仅当"首选协议失败、回退协议成功"时更新；更新用 `threading.Lock` 保护并二次确认，值真正变化才写 `meta.szse_margin_scheme`，消除 8 线程并发时 http/https 来回翻转与重复写库。
+3. **启动错峰提前启动**：`_on_idx_tab_changed` 在结果未就绪时立即 `_start_preload_task('index', cur_index)`；`_on_nav_change` 切到板块/大盘/两融且结果未就绪时同样立即启动对应预加载（`_start_preload_task` 防重入，后续定时器自动跳过）。
+4. **交易日历每天最多联网一次**：本地缓存满足"最后日期 >= 今天"或"`trade_calendar_date == 今天`"任一条件即直接使用（跨年也不反复联网）；联网失败但本地有旧日历时继续使用旧日历，不回退"周一到周五"近似。
+
+## 版本 v1.6.3（更新说明）
+
+启动性能专项（不改数据口径、不改 SQLite 原有表结构、不动对外接口）：
+
+1. **消除 K 线缓存惊群**：`_load_raw_cache()` 增加进程级互斥锁 `_RAW_CACHE_LOCK` + 双重检查锁定（DCL），多线程并发预加载只读盘/解析一次 101MB JSON；`_bulk_save_cache`/`_bulk_merge_cache` 改为持锁写时复制；`load_adj_map` 增加进程内缓存（167 万行 `klines_adj` 只全表扫一次，`_bulk_save_adj` 写入时增量更新、清空时失效），`_RAW_CACHE`/`_ADJ_CACHE` 均按 `DB` 路径隔离（切换数据库自动失效）。
+2. **指数计算快照秒开**：`init_db()` 追加 `idx_compute_cache(code, latest_date, fingerprint, data, ts)` 表；`compute()` 在 `not force` 且 `not refresh_basis`、指纹（`TARGET_FROM`/`START_BENCH`/`meta.data_ver`/成分哈希）一致且快照日期达到渲染级（≥T-1）时，直接反序列化快照并只轻量拼最新基差，跳过 101MB K 线解析、167 万行复权扫描与 `_aggregate_highlow()`；快照落后 T 或当日基差缺失仍按原 B 方案提交 `_bg_submit` 后台补齐。`_bulk_save_cache`/`_bulk_merge_cache`/`_bulk_save_adj` 写库时更新 `meta.data_ver` 实现 O(1) 指纹。
+3. **交易日历本地持久化**：`_calendar()` 优先读 `meta.trade_calendar_days/trade_calendar_date`，缓存覆盖到今天则直接使用（不联网、不 import akshare）；过期才联网并用 `df['trade_date'].astype(str).str[:10]` 向量化解析后落盘。
+4. **启动线程错峰调度**：`App.__init__` 先恢复上次数据源与指数子选项卡，只立即启动首屏页签所需数据源（指数页仅当前子选项卡那 1 个指数；操作页本地极速渲染、不立即启动行情线程），其余按 400ms 步进经 `root.after` 错峰启动；`_preload_pending` 聚合进度与 `loading` 防重入逻辑保持不变。
+5. **深市两融协议记忆**：`_szse_margin_day` 记住上次成功的协议（`_SZSE_PREF_SCHEME`，默认 https），下次优先尝试、失败仍自动回退，避免每次启动与看门狗先白等 HTTPS 超时。
+6. 性能观测日志：`复盘_debug.log` 记录 `raw cache loaded`、`adj cache loaded`、`trade calendar DB cache HIT/MISS`、`compute <code> snapshot HIT/MISS/FULL`；`复盘_gui.log` 记录 `startup preload plan` 与各任务 `preload start`。
+
+## 版本 v1.6.2（更新说明）
+
+「操作」页签交互与视觉升级（`复盘_评分记录.json` / `复盘_ui.json` 路径与字段 100% 向后兼容）：
+
+1. **主页面重构**：去掉纵向滚动大段静态卡片与内嵌打分表单，改为「顶部精简栏 + 左极简评分表 + 右评分走势图」。左侧表固定约 318px、仅两列（`日期 YYYY-MM-DD 周X` / `评分`），按分档设置前景色（≥5 分暖红、2-4 分琥珀橙、0-1 分冷绿、未评浅灰），今天未评显示醒目的 `● 今日待评`；保留隔行底色、表头排序、右键 / `Ctrl+C` 复制。单击行底部摘要栏即时显示该日五项明细与试错方式；双击 / 回车 / 空格打开评分弹窗。顶部提供 `[今日评分]`（非交易日禁用并显示休市）与 `[? 规则说明]` 只读口径弹窗。
+2. **右侧评分走势图**：`_draw_line` 扩展可选参数 `y_range`（固定纵轴）与 `hlines`（水平参考线），原有指数/板块/大盘/两融 8 张图行为不变；评分走势固定 0~10 分并画「投入线 5」「试错线 2」，面积填充 + 末点高亮 + 悬停读数，随工具栏「图表周期」（30/60/90/全部）同步缩放；无记录时显示占位提示。
+3. **升级版评分弹窗**：顶部「当日盘面」快照条（从已缓存的大盘情绪/沪深300/中证2000/板块 OBV/两融结果按日期纯内存匹配，不联网，缺项显示 `-`）；5 项改用大色块分段按钮；键盘 `2/1/0`（含小键盘）给 ▶ 行打分并自动下移、`↑/↓` 切换行、评完 5 项回车保存、`Esc` 取消；标题行 `[◀ 上一日] [下一日 ▶]` 连续补录（已评完且有修改时先自动保存再翻页）；底部「清除该日记录」仅对已有记录可用。
+4. **全局联动**：操作页支持导出评分记录 Excel（日期、星期、合计、结论、五项档位、试错方式）；行情预加载/刷新完成后自动刷新打开中的评分弹窗盘面快照；交易日与非交易日、跨天重置、休市记录剔除等纪律保持不变。
+
+## 版本 v1.6.1（更新说明）
+
+1. **评分记录表只列交易日**：记录表改为逐交易日列出（至少最近 20 个交易日，并覆盖已有记录的最早日期），周末/节假日不出现；未评分的交易日显示 `-`（灰色），已评的显示合计/结论/五项档位/试错方式。
+2. **双击日期弹窗补录/修改**：双击记录表某一行弹出该交易日的评分弹窗，勾选 5 项评分与试错方式（未选完 5 项不能保存），在同一弹窗里即可补录漏评的历史交易日或修改已评结果；保存后写回 `复盘_评分记录.json` 并刷新表格，若是今天的行会同步操作页当前评分。
+3. **计算核心结构拆分（纯重构，无口径变化）**：原约 2769 行的 `server.py` 按职责拆分到 `core/` 包——`config`（路径/日志/时区/ths 会话/基础常量）、`db_cal`（SQLite 缓存与交易日历）、`block_obv`（板块 OBV）、`market_wencai`（问财大盘情绪/成交额/明细）、`margin`（两融）、`index_basis`（指数成分/K线复权/新高新低/期货基差）；`server.py` 保留为兼容门面，`gui.py` 与 `tests/` 无需改任何 import。
+4. **界面结构拆分（纯重构，UI 样式与功能不变）**：原约 3016 行的 `gui.py` 拆分为 `ui/` 包——`theme`（颜色/表头常量、日志、`复盘_ui.json` 读写、单实例守卫）、`charts`（Canvas 折线图与悬停读数）、`tables`（Treeview 通用体验、大盘 Canvas 表格与明细弹窗）、`ops_view`（「操作」页签、评分与评分记录）；`gui.py` 仅保留主入口 `App`（工具栏、主窗口生命周期、预加载与 watchdog 调度、`_ui_call` 线程队列、渲染协调），各视图以混入类（Mixin）方式组合，日志/配置/评分记录文件路径规则不变。
+
+## 版本 v1.6.0（更新说明）
+
+1. **新增「操作」页签**：一级数据源下拉新增「操作」，承载短线操作纪律规则卡——试错仓位占总体 5%、投入仓位 10-20%；区分判断性试错（模拟买入，市场预期参考按参与性的一半计）与参与性试错（实际买入）。
+2. **市场环境评分**：①市场情绪 ②市场趋势 ③市场量能 ④市场方向 ⑤市场收益 五项，每项按 2/1/0 打分（满分 10 分），自动合计并给出仓位建议：5 分及以上投入、2-4 分试错、2 分以下观望。评分与试错方式写入 `复盘_ui.json`，重启后恢复，「重置评分」一键清零。
+3. **每日评分记录**：5 项**评完**即按日期记入 `复盘_评分记录.json`（同日重评覆盖当日、未评完不留残缺行），操作页内置「评分记录」表可按日回看：日期 / 合计 / 结论 / 五项档位 / 试错方式，最新在上。评分只对当天有效：跨天重启自动从零开始（常驻挂机跨 0 点也会自动清空），旧分数留在记录文件里，不会拿昨天的分数判断今天的市场。
+4. **只在交易日评分**：周末直接判定休市并禁用全部评分控件；工作日按 akshare 交易日历识别节假日（拿不到日历时回退周一~周五），休市日不写入记录。历史表里误留的休市日记录（周末/节假日）启动时自动剔除，记录表标题标注「仅交易日」。
+5. **应用更名**：窗口标题、单实例提示、启动日志、打包产物（`复盘.exe`）与目录统一由「指数新高新低复盘」改为「复盘」；`Ctrl+5` 切换到操作页。
+6. 操作页不参与行情预加载与刷新，`立即刷新` 按钮在该页禁用，`导出xlsx` 提示无行情数据。
 
 ## 版本 v1.5.4（更新说明）
 
@@ -203,28 +248,42 @@ A股指数新高新低复盘桌面工具（Python + Tkinter）。每日自动更
 
 ## 目录结构
 ```
-指数新高新低复盘\
+复盘\
 ├── 运行版\                      ← 交付/日常使用（双击 exe，PyInstaller onedir）
-│   ├── 指数新高新低复盘.exe      ← 主程序（运行时数据用 exe 同目录文件）
+│   ├── 复盘.exe                ← 主程序（运行时数据用 exe 同目录文件）
 │   ├── klines_idx.db            ← 行情缓存（含最新交易日，自动每日更新）
+│   ├── 复盘_评分记录.json        ← 每日市场环境评分记录（操作页自动写入）
+│   ├── 复盘_ui.json              ← 界面偏好（窗口位置、上次数据源、当天评分）
 │   ├── _internal\               ← 打包依赖库（勿手改）
 │   └── 启动复盘工具.bat          ← 兜底启动器（仅运行目录写权限失效时用）
 │
 └── 源码\
-    ├── server.py                ← 计算核心（三指数新高新低/板块OBV/大盘情绪/基差）
-    ├── gui.py                   ← Tkinter 界面（含每日自动更新 watchdog）
+    ├── server.py                ← 计算核心兼容门面（转发到 core/，保持原 import 不变）
+    ├── core\                    ← 计算核心（按职责拆分的子模块）
+    │   ├── config.py            ← 路径常量/日志 _dbg/时区/thsdk 串行会话/to_ths/基础常量
+    │   ├── db_cal.py            ← SQLite 初始化、K线/后复权缓存读写合并、交易日历
+    │   ├── block_obv.py         ← 板块列表与成分、OBV 强势统计、同花顺当日增量补齐
+    │   ├── market_wencai.py     ← 问财大盘情绪、成交总额回填、涨停/连板/跌停/炸板明细
+    │   ├── margin.py            ← 沪深京三市两融（融资余额）
+    │   └── index_basis.py       ← 指数成分/K线复权/后台增量/新高新低/期货基差
+    ├── gui.py                   ← 主入口 App：工具栏/生命周期/预加载与 watchdog/线程队列/渲染协调
+    ├── ui\                      ← 界面视图与工具（混入 gui.App）
+    │   ├── theme.py             ← 颜色/表头常量、日志、复盘_ui.json 读写、单实例守卫
+    │   ├── charts.py            ← Canvas 折线图、面积填充、末点高亮、悬停读数
+    │   ├── tables.py            ← Treeview 隔行底色/排序/复制、大盘 Canvas 表格与明细弹窗
+    │   └── ops_view.py          ← 「操作」页签：精简评分表 + 评分走势图 + 升级版评分弹窗（盘面快照/键盘盲打/翻页/清除）
     ├── sz50_cons.csv            ← 上证50成分
     ├── sz300_cons.csv           ← 沪深300成分
     ├── zz2000_cons.csv          ← 中证2000成分
-    ├── tests\test_basis_robustness.py  ← 基差持续自愈离线回归测试（改 server.py 后必跑）
-    ├── 指数新高新低复盘.spec      ← 当前打包配置（PyInstaller）
+    ├── tests\                   ← 离线回归测试（test_basis_robustness / test_adj / test_margin）
+    ├── 复盘.spec                ← 当前打包配置（PyInstaller）
     └── 构建并发布.bat             ← 一键：回归测试 → 打包 → 发布到 运行版
 ```
 
 > 说明：源码目录不再保留 `klines_idx.db` 副本，spec 的 datas 直接引用 `..\运行版\klines_idx.db`。运行数据只存在于 `运行版\`，避免两份 db 长期不同步。
 
 ## 运行方式
-- 正式使用：双击桌面「指数新高新低复盘」快捷方式，或 `运行版\指数新高新低复盘.exe`
+- 正式使用：双击桌面「复盘」快捷方式，或 `运行版\复盘.exe`
 - 开发调试：`cd 源码` 后 `python gui.py`（需 `pip install thsdk akshare pandas numpy zhipuai` 等依赖）
 
 ## 修改代码后的必做清单（防"改了没生效"）
@@ -237,8 +296,8 @@ A股指数新高新低复盘桌面工具（Python + Tkinter）。每日自动更
 2. 重新打包并发布（推荐：直接双击 `源码\构建并发布.bat`，它会自动跑测试、打包、发布到 `运行版\`）。
    手动等价操作（在源码目录，Python 3.12 环境）：
    ```
-   cd /d D:\code\work\指数新高新低复盘\源码
-   Python312 -m PyInstaller "指数新高新低复盘.spec" --noconfirm
+   cd /d D:\code\work\复盘\源码
+   Python312 -m PyInstaller "复盘.spec" --noconfirm
    ```
    注意：
    - 打包前先关闭正在运行的 exe（否则 DLL 占用会导致 COLLECT 失败），`构建并发布.bat` 会自动检测；
@@ -247,7 +306,7 @@ A股指数新高新低复盘桌面工具（Python + Tkinter）。每日自动更
    - spec 内 datas 的 csv 取自源码目录，db 取自 `..\运行版\klines_idx.db`。
 3. 打包后核对版本（防旧 exe）：
    - 检查 exe 的 LastWriteTime 是否为本次打包时间；
-   - 启动后窗口标题应显示 `指数新高新低复盘 v1.5.1`；
+   - 启动后窗口标题应显示 `复盘 v1.6.4`；
    - 或查看 exe 同目录 `复盘_gui.log` 首行的版本号。
 
 ## 数据自动更新
@@ -255,4 +314,80 @@ A股指数新高新低复盘桌面工具（Python + Tkinter）。每日自动更
 - 缓存命中最新交易日 → 仅加载缓存秒出；否则全量加载。
 - 板块源端 akshare 常滞后一日，已用 thsdk 增量补齐当日。
 - 中证2000 含极少数停牌成分（如华昌化工无当日数据），判定时已放宽容忍阈值，不会因个别股反复全量重拉。
+## 云端自动更新引擎（GitHub Actions）
+
+桌面版计算核心 `core/` 继续负责全部行情计算，云端只做「定时调用 + 导出轻量静态 JSON」。新增文件：
+
+| 文件 | 作用 |
+| --- | --- |
+| `export_static_data.py` | 调用 `server.py` / `core/` 刷新后导出 `public_data/`；模块级容错，失败回退 SQLite 旧缓存并写入 `manifest.json.warnings` |
+| `.github/workflows/daily_update.yml` | `windows-latest` 定时任务：恢复/回传 `klines_idx.db` 增量缓存 → 导出 → 强推 `gh-pages` |
+| `requirements-cloud.txt` | 云端任务依赖（akshare / pandas / numpy / requests / thsdk） |
+| `tests/test_export_static_data.py` | 导出器离线回归测试（7 个用例，不联网） |
+| `android/` | Kotlin + Jetpack Compose 原生 Android 工程 |
+
+### 1. 导出脚本本地用法
+
+```bat
+cd /d D:\code\work\复盘\源码
+python tests\test_export_static_data.py
+python export_static_data.py --no-refresh --out public_data
+python export_static_data.py --stage all --out public_data
+```
+
+`--stage` 取值：`all`（全部刷新并导出）、`close`（收盘首轮：大盘/成交额/板块/三指数）、`basis`（补齐股指期货远月基差）、`margin`（补齐沪深京两融）。`--no-refresh` 不联网，仅导出 `klines_idx.db` 已有缓存。导出文件全部为 UTF-8 无 BOM 紧凑 JSON：
+
+- `manifest.json`：`version`、`updated_at`（北京时间）、`latest_trading_date`、`trade_calendar`（2024-01-01 起至今及未来已公布交易日）、`files`（各文件 `bytes` + `sha256`，不含 manifest 自身）、`detail_dates`（最近 60 个交易日中已导出的明细日期）、`warnings`。
+- `market.json`：`days[]`，每日含 `date / amount(成交总额,万亿) / red / green / zt / yizi / fzt / dt / zhaban / lb / lb2 / lb3 / lb3p / high_lb`。
+- `market_detail/YYYY-MM-DD.json`：`date / zt[{code,name,lb_days,xtype}] / dt[{code,name}] / zb[{code,name}]`。
+- `index_000016.json`、`index_000300.json`、`index_932000.json`：`code / name / future / days[{date,high_count,low_count,basis,high[],low[]}]`。基差沿用 `n >= ref` 合约齐备校验；缺失日期 `basis` 为 `null`。
+- `block.json`：`days[{date,obv_strong,obv_strong_above60,obv_strong_names[],obv_above60_names[]}]`。
+- `margin.json`：`days[{date,sh,sz,bj,total,chg}]`；三市缺任一市时 `total` 与 `chg` 强制为 `null`。
+
+### 2. GitHub 首次启用步骤
+
+1. 把整个 `源码/` 工程推送到一个**公开** GitHub 仓库（必须包含 `.github/workflows/daily_update.yml`、`core/`、`ui/`、`server.py`、`export_static_data.py`、`requirements-cloud.txt` 及三个成分 CSV）。`public_data/` 与 `klines_idx.db` 不需要提交，前者由 Actions 生成，后者由 Release 缓存传递。
+2. 打开仓库 **Settings → Actions → General → Workflow permissions**，选择 **Read and write permissions** 并保存（`GITHUB_TOKEN` 需要写 `gh-pages` 分支和 `db-cache` Release）。
+3. 打开 **Actions → Daily Data Update → Run workflow**，`stage` 选 `all` 手动跑一次首次全量构建。成功后会自动创建固定标签 `db-cache` 的 Release 并上传 `klines_idx.db.gz`，后续每次运行只做当日增量（预计 2~4 分钟，首次建库/补 60 日明细会更久）。
+4. 打开 **Settings → Pages → Build and deployment**：Source 选 **Deploy from a branch**，Branch 选 **`gh-pages` / (root)**，保存。等待 Pages 地址生效：`https://<owner>.github.io/<repo>/manifest.json`。
+5. 验证两条线路可访问：
+   - jsDelivr：`https://cdn.jsdelivr.net/gh/<owner>/<repo>@gh-pages/manifest.json`
+   - GitHub Pages：`https://<owner>.github.io/<repo>/manifest.json`
+   若仓库名/用户名与默认 `kkwlkc/index-high-low-fupan` 不同，在 APP「设置与备份 → 数据源配置」中改成自己的两条地址并保存。
+
+定时规则（UTC 换算为北京时间，周一至周五）：`20 7 * * 1-5` → 15:20 首轮；`0 9 * * 1-5` → 17:00 补基差；`30 13 * * 1-5` → 21:30 补两融。GitHub 定时任务可能有数分钟排队延迟；公开仓库的 Actions 分钟数不计量。`gh-pages` 由工作流每次强制推送覆盖，请勿在该分支手工修改。`windows-latest` 是硬性要求，因为 `thsdk` 依赖 Windows 原生 `hq.dll`。
+
+## Android 原生客户端（Kotlin + Jetpack Compose）
+
+工程位于 `android/`，包名 `com.fupan.android`，版本 `1.6.4`，minSdk 26 / targetSdk 35。请用 Android Studio 单独打开 `android/` 目录（不要直接打开 Python 根目录）。
+
+- 架构：`data`（Room / DataStore / OkHttp / WorkManager / 导出）→ `domain`（模型与纯逻辑：评分规则、交易日历、增量规划、快照文本）→ `ui`（Compose 页面 + 单 ViewModel StateFlow 单向数据流）。
+- 本地缓存：Room（SQLite WAL）存放大盘、按日明细、三指数、板块、两融、交易日历以及**只属于本机的操作评分记录**；DataStore 保存上次页签、指数子页签、图表周期、数据源镜像、试错方式与已同步文件 sha256。
+- 同步：先拉 `manifest.json`，仅下载 sha256/字节数变化的 6 个核心 JSON，校验通过后事务写库；主/备线路顺序为「自定义镜像 → jsDelivr → GitHub Pages」，单文件失败自动回退下一线路。个股明细点击某日时再按需下载 `market_detail/{date}.json` 并缓存。
+- 后台更新：WorkManager 周期任务，工作日北京时间 15:30 / 17:15 / 21:45 后且有网络时静默检查更新（周末跳过）；APP 打开时优先渲染 Room 缓存，并在距上次同步超过 15 分钟时静默增量检查一次。
+- 页面：底部导航 `大盘 / 指数 / 板块 / 两融 / 操作`；顶部显示数据最新日期、全局图表周期（30/60/90/全部）、立即同步与「导出/设置」菜单。宽屏（≥720dp，横屏/平板）自动切换左右分栏。
+- 折线图：`ui/components/ReviewLineChart.kt` 基于 Compose Canvas 自研，支持平滑多序列、单序列 25% 面积填充、`floorZero`、`boldZero`（0 位置加粗基准线 + 加粗 0 标签）、`yRange`、`hLines`、末点白描边高亮与数值标签、手指拖动吸附十字线与 `#FFFEF2` 读数面板。
+- 操作页：5 项评分（每项 2/1/0）、试错方式、分档结论、休市禁用今日评分、非交易日脏数据剔除、跨 0 点自动重置、本地盘面快照、上一日/下一日自动保存翻页、清除记录、SAF 导入/导出 `复盘_评分记录.json`，与桌面版 JSON 字段完全一致。
+
+### Android 构建与 Release APK 打包
+
+前置：Android Studio Ladybug 或更新版本（自带 JDK 17），Android SDK Platform 35 + Build-Tools 35.0.0。
+
+1. Android Studio：`File → Open` 选择 `源码/android`，等待 Gradle Sync 完成，连接手机或启动模拟器后点击 Run 即可安装调试版（`applicationId` 为 `com.fupan.android.debug`）。
+2. 命令行构建（`android/` 目录下）：
+   ```bat
+   gradlew.bat testDebugUnitTest
+   gradlew.bat assembleRelease
+   ```
+   本机单元测试与仓库集成测试共 47 项：42 项纯 JVM 测试（评分规则、交易日校验、JSON 导入导出、增量校验、快照文本、CSV/XLSX 导出、定时延迟、走势数据清洗）＋ 5 项 Robolectric + MockWebServer 集成测试（真实 OkHttp 下载、sha256 校验与线路回退、Room 事务落库、第二次同步仅重下变化文件、明细按需下载与离线缓存、评分落库/备份/恢复）。首次运行 Robolectric 会从阿里云镜像下载 `android-all` 运行时。若 Windows 中文路径导致测试 JVM 报 `ClassNotFoundException`（编译与打包不受影响），可把 `android/` 复制到纯英文路径（如 `D:\fupan_android`）再执行测试。
+3. 签名：未提供 `android/keystore.properties` 时，`release` 构建自动使用 Android 默认 debug 签名，因此 `assembleRelease` 产出的 `android/app/build/outputs/apk/release/app-release.apk` 可直接安装分享（APK Signature Scheme v2，签名者为 Android Debug）。正式发布时用 `keytool -genkeypair` 生成自己的 keystore，并在 `android/keystore.properties` 填入：
+   ```properties
+   storeFile=fupan-release.jks
+   storePassword=你的仓库密码
+   keyAlias=fupan
+   keyPassword=你的密钥密码
+   ```
+   再次执行 `gradlew.bat assembleRelease`，产物仍在 `android/app/build/outputs/apk/release/app-release.apk`。`keystore.properties`、`*.jks`、`*.keystore` 已在 `android/.gitignore` 中忽略，切勿提交。
+4. 中文目录适配：原工程路径含「复盘\源码」，`android/gradle.properties` 已设置 `android.overridePathCheck=true` 让 AGP 放行 Windows 中文路径构建；`android/settings.gradle.kts` 优先使用阿里云 Maven 镜像并保留 `google()` / `mavenCentral()` 兜底，以便国内网络下载依赖。
+
 *（内容由AI生成，仅供参考）*

@@ -1,0 +1,7 @@
+# GitHub Actions 云端每日更新引擎所需依赖（Windows runner，Python 3.12）
+# thsdk 在 Windows 上原生调用其自带 hq.dll，必须使用 windows-latest。
+akshare>=1.18.49
+pandas>=2.2
+numpy>=2.0
+requests>=2.32
+thsdk>=1.7.18
