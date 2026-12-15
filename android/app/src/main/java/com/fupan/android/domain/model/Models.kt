@@ -1,5 +1,7 @@
 package com.fupan.android.domain.model
 
+import androidx.room.ColumnInfo
+
 const val DEFAULT_JSDELIVR = "https://cdn.jsdelivr.net/gh/kkwlkc/index-high-low-fupan@gh-pages/"
 const val DEFAULT_GITHUB_PAGES = "https://kkwlkc.github.io/index-high-low-fupan/"
 
@@ -74,6 +76,35 @@ data class IndexDay(
     val basis: Double?,
     val high: List<StockRef>,
     val low: List<StockRef>,
+)
+
+/** 指数逐日轻量投影：列表流只查计数/基差，不读取 high_json / low_json。 */
+data class IndexDaySummary(
+    @ColumnInfo(name = "index_code") val indexCode: String,
+    val date: String,
+    @ColumnInfo(name = "high_count") val highCount: Int,
+    @ColumnInfo(name = "low_count") val lowCount: Int,
+    val basis: Double?,
+)
+
+data class IndexDayDetail(
+    val code: String,
+    val date: String,
+    val high: List<StockRef>,
+    val low: List<StockRef>,
+)
+
+/** 板块逐日轻量投影：列表流只查计数，不读取 strong_names_json / above60_names_json。 */
+data class BlockDaySummary(
+    val date: String,
+    @ColumnInfo(name = "obv_strong") val obvStrong: Int,
+    @ColumnInfo(name = "obv_strong_above60") val obvStrongAbove60: Int,
+)
+
+data class BlockDayNames(
+    val date: String,
+    val strongNames: List<String>,
+    val above60Names: List<String>,
 )
 
 data class BlockDay(

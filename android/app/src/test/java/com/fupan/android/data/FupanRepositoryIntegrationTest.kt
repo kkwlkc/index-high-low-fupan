@@ -201,22 +201,38 @@ class FupanRepositoryIntegrationTest {
         assertEquals(3500, market.last().red)
         assertEquals(5, market.last().highLb)
 
-        val hs300 = repo.indexDays("000300").first()
+        val hs300 = repo.indexDaySummaries("000300").first()
         assertEquals(1, hs300.size)
         assertEquals(2, hs300[0].highCount)
         assertEquals(1, hs300[0].lowCount)
         assertNull(hs300[0].basis)
-        assertEquals("浦发银行", hs300[0].high[0].name)
-        val zz = repo.indexDays("932000").first()
+        val (hs300High, hs300Low) = repo.getIndexDayDetail("000300", "2026-12-11")
+        assertEquals("浦发银行", hs300High[0].name)
+        assertEquals("000002", hs300Low.single().code)
+        val zz = repo.indexDaySummaries("932000").first()
         assertEquals(-3.5, zz[0].basis ?: 0.0, 0.0001)
         assertEquals(1, zz[0].highCount)
         assertEquals(2, zz[0].lowCount)
+        val (zzHigh, zzLow) = repo.getIndexDayDetail("932000", "2026-12-11")
+        assertEquals("600000", zzHigh.single().code)
+        assertEquals(listOf("000001", "000002"), zzLow.map { it.code })
 
-        val block = repo.blockDays.first()
+        val block = repo.blockDaySummaries.first()
         assertEquals(12, block[0].obvStrong)
         assertEquals(4, block[0].obvStrongAbove60)
-        assertEquals(listOf("半导体", "软件服务"), block[0].strongNames)
-        assertEquals(listOf("煤炭"), block[0].above60Names)
+        val (strongNames, above60Names) = repo.getBlockDayNames("2026-12-11")
+        assertEquals(listOf("半导体", "软件服务"), strongNames)
+        assertEquals(listOf("煤炭"), above60Names)
+
+        val snapshot = repo.buildSnapshot("2026-12-11")
+        assertTrue(snapshot.contains("成交 1.23万亿"))
+        assertTrue(snapshot.contains("沪深300新高 2/新低 1"))
+        assertTrue(snapshot.contains("中证2000新高 1/新低 2"))
+        assertTrue(snapshot.contains("OBV强势板块 12个"))
+        assertEquals(
+            "成交 - ｜ 涨停 - / 跌停 - / 炸板 - / 最高 -板 ｜ 沪深300新高 -/新低 - · 中证2000新高 -/新低 - ｜ OBV强势板块 - ｜ 两融 -",
+            repo.buildSnapshot("2099-01-01"),
+        )
 
         // 缺京市：即使服务端误给 total=99999 也必须归一为 null，chg 为 null
         val margin = repo.marginDays.first()
@@ -264,7 +280,7 @@ class FupanRepositoryIntegrationTest {
         assertEquals(6, outcome.updatedFiles)
         assertEquals("block.json", fallbackRequests.toList().single())
         assertEquals(1, primaryRequests.count { it == "block.json" })
-        assertEquals(12, repo.blockDays.first()[0].obvStrong)
+        assertEquals(12, repo.blockDaySummaries.first()[0].obvStrong)
         assertEquals(2, repo.marketDays.first().size)
     }
 
@@ -281,7 +297,7 @@ class FupanRepositoryIntegrationTest {
         assertTrue(failed.message.contains("market.json"))
         assertEquals(5, failed.updatedFiles)
         assertTrue(repo.marketDays.first().isEmpty())
-        assertEquals(1, repo.blockDays.first().size)
+        assertEquals(1, repo.blockDaySummaries.first().size)
         // 成功文件的哈希已记录，失败文件未记录
         val hashes = prefs.flow.first().syncedHashes
         assertTrue(hashes.containsKey("block.json"))

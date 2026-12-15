@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -108,28 +109,32 @@ private fun MarginTable(days: List<MarginDay>) {
             if (rowsDesc.isEmpty()) {
                 EmptyPlaceholder("暂无两融数据，请点击右上角立即同步")
             } else {
-                rowsDesc.forEachIndexed { index, d ->
-                    val bg = if (index % 2 == 0) Color.White else FupanColors.RowOdd
-                    val chgColor = when {
-                        d.chg == null || d.chg == 0.0 -> FupanColors.Text
-                        d.chg > 0 -> FupanColors.Red
-                        else -> FupanColors.Green
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().height(340.dp),
+                ) {
+                    itemsIndexed(rowsDesc, key = { _, d -> d.date }) { index, d ->
+                        val bg = if (index % 2 == 0) Color.White else FupanColors.RowOdd
+                        val chgColor = when {
+                            d.chg == null || d.chg == 0.0 -> FupanColors.Text
+                            d.chg > 0 -> FupanColors.Red
+                            else -> FupanColors.Green
+                        }
+                        Row(Modifier.fillMaxWidth().background(bg)) {
+                            CellBox(d.date, 96.dp, background = bg, fontSize = 11.sp, bold = true)
+                            CellBox(Formatters.amount(d.sh), 88.dp, background = bg)
+                            CellBox(Formatters.amount(d.sz), 88.dp, background = bg)
+                            CellBox(Formatters.amount(d.bj), 84.dp, background = bg)
+                            CellBox(
+                                Formatters.amount(d.total), 92.dp, background = bg,
+                                color = FupanColors.Blue, bold = true,
+                            )
+                            CellBox(
+                                Formatters.signedAmount(d.chg), 96.dp, background = bg,
+                                color = chgColor, bold = d.chg != null,
+                            )
+                        }
+                        HorizontalDivider(color = FupanColors.GridLight, thickness = 0.5.dp)
                     }
-                    Row(Modifier.fillMaxWidth().background(bg)) {
-                        CellBox(d.date, 96.dp, background = bg, fontSize = 11.sp, bold = true)
-                        CellBox(Formatters.amount(d.sh), 88.dp, background = bg)
-                        CellBox(Formatters.amount(d.sz), 88.dp, background = bg)
-                        CellBox(Formatters.amount(d.bj), 84.dp, background = bg)
-                        CellBox(
-                            Formatters.amount(d.total), 92.dp, background = bg,
-                            color = FupanColors.Blue, bold = true,
-                        )
-                        CellBox(
-                            Formatters.signedAmount(d.chg), 96.dp, background = bg,
-                            color = chgColor, bold = d.chg != null,
-                        )
-                    }
-                    HorizontalDivider(color = FupanColors.GridLight, thickness = 0.5.dp)
                 }
             }
         }

@@ -27,14 +27,17 @@ import com.fupan.android.data.remote.MarketDayDto
 import com.fupan.android.data.remote.MarketDetailFileDto
 import com.fupan.android.data.remote.MarketFileDto
 import com.fupan.android.data.remote.StockRefDto
+import com.fupan.android.domain.logic.MarketSnapshotBuilder
 import com.fupan.android.domain.logic.ScoreBackup
 import com.fupan.android.domain.logic.ScoreRules
 import com.fupan.android.domain.logic.SyncPlanner
 import com.fupan.android.domain.logic.TradeCalendarLogic
 import com.fupan.android.domain.model.BlockDay
+import com.fupan.android.domain.model.BlockDaySummary
 import com.fupan.android.domain.model.ExportFile
 import com.fupan.android.domain.model.ImportOutcome
 import com.fupan.android.domain.model.IndexDay
+import com.fupan.android.domain.model.IndexDaySummary
 import com.fupan.android.domain.model.ManifestInfo
 import com.fupan.android.domain.model.MarginDay
 import com.fupan.android.domain.model.MarketDay
@@ -48,6 +51,7 @@ import com.fupan.android.domain.model.ZtStock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -89,25 +93,81 @@ class FupanRepository(
     val prefsFlow: Flow<UserPrefs> = prefs.flow
 
     val marketDays: Flow<List<MarketDay>> =
-        dao.observeMarketDays().map { list -> list.map { it.toDomain() } }
+        dao.observeMarketDays()
+            .map { list -> list.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
 
-    fun indexDays(code: String): Flow<List<IndexDay>> =
-        dao.observeIndexDays(code).map { list -> list.map { it.toDomain() } }
+    /** 指数列表流：仅轻量投影（计数 + 基差），不读取也不反序列化 high_json / low_json。 */
+    fun indexDaySummaries(code: String): Flow<List<IndexDaySummary>> =
+        dao.observeIndexDaySummaries(code)
+            .map { list -> list }
+            .flowOn(Dispatchers.Default)
 
-    val blockDays: Flow<List<BlockDay>> =
-        dao.observeBlockDays().map { list -> list.map { it.toDomain() } }
+    /** 板块列表流：仅轻量投影（计数），不读取也不反序列化板块名单 JSON。 */
+    val blockDaySummaries: Flow<List<BlockDaySummary>> =
+        dao.observeBlockDaySummaries()
+            .map { list -> list }
+            .flowOn(Dispatchers.Default)
 
     val marginDays: Flow<List<MarginDay>> =
-        dao.observeMarginDays().map { list -> list.map { it.toDomain() } }
+        dao.observeMarginDays()
+            .map { list -> list.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
 
     val operationRecords: Flow<List<OperationRecord>> =
-        dao.observeOperationRecords().map { list -> list.map { it.toDomain() } }
+        dao.observeOperationRecords()
+            .map { list -> list.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
 
     val calendarDates: Flow<List<String>> =
-        dao.observeCalendar().map { list -> list.map { it.date } }
+        dao.observeCalendar()
+            .map { list -> list.map { it.date } }
+            .flowOn(Dispatchers.Default)
 
     val manifest: Flow<ManifestInfo?> =
-        dao.observeMeta(KEY_MANIFEST).map { raw -> raw?.let { parseManifest(it) } }
+        dao.observeMeta(KEY_MANIFEST)
+            .map { raw -> raw?.let { parseManifest(it) } }
+            .flowOn(Dispatchers.Default)
+
+    // ------------------------------------------------------------------ 单日按需明细（IO 查询 + 反序列化）
+    suspend fun getIndexDayDetail(code: String, date: String): Pair<List<StockRef>, List<StockRef>> =
+        withContext(Dispatchers.IO) {
+            val entity = dao.getIndexDay(code, date)
+                ?: return@withContext emptyList<StockRef>() to emptyList()
+            decodeRefs(entity.highJson) to decodeRefs(entity.lowJson)
+        }
+
+    suspend fun getBlockDayNames(date: String): Pair<List<String>, List<String>> =
+        withContext(Dispatchers.IO) {
+            val entity = dao.getBlockDay(date)
+                ?: return@withContext emptyList<String>() to emptyList()
+            decodeStrings(entity.strongNamesJson) to decodeStrings(entity.above60NamesJson)
+        }
+
+    /** 评分弹窗盘面快照：按主键点查当日单条摘要，耗时 < 1ms，不加载全量行情。 */
+    suspend fun buildSnapshot(date: String): String = withContext(Dispatchers.IO) {
+        val market = dao.getMarketDay(date)?.toDomain()
+        val hs300 = dao.getIndexDaySummary("000300", date)?.toDomain()
+        val zz2000 = dao.getIndexDaySummary("932000", date)?.toDomain()
+        val block = dao.getBlockDaySummary(date)?.let {
+            BlockDay(
+                date = it.date,
+                obvStrong = it.obvStrong,
+                obvStrongAbove60 = it.obvStrongAbove60,
+                strongNames = emptyList(),
+                above60Names = emptyList(),
+            )
+        }
+        val margin = dao.getMarginDay(date)?.toDomain()
+        MarketSnapshotBuilder.build(
+            date = date,
+            market = market,
+            hs300 = hs300,
+            zz2000 = zz2000,
+            block = block,
+            margin = margin,
+        )
+    }
 
     // ------------------------------------------------------------------ 偏好设置
     suspend fun setLastTab(value: String) = prefs.setLastTab(value)
@@ -500,6 +560,16 @@ private fun MarketDay.toEntity(): MarketDayEntity = MarketDayEntity(
 )
 
 private fun MarketDayDto.toEntity(): MarketDayEntity = toDomain().toEntity()
+
+private fun IndexDaySummary.toDomain(): IndexDay = IndexDay(
+    indexCode = indexCode,
+    date = date,
+    highCount = highCount,
+    lowCount = lowCount,
+    basis = basis,
+    high = emptyList(),
+    low = emptyList(),
+)
 
 private fun IndexDayEntity.toDomain(): IndexDay = IndexDay(
     indexCode = indexCode,

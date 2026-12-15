@@ -49,12 +49,7 @@ import com.fupan.android.domain.logic.OperationChartLogic
 import com.fupan.android.domain.logic.ScoreRules
 import com.fupan.android.domain.logic.ScoreTier
 import com.fupan.android.domain.logic.TradeCalendarLogic
-import com.fupan.android.domain.model.BlockDay
-import com.fupan.android.domain.model.IndexDay
-import com.fupan.android.domain.model.MarginDay
-import com.fupan.android.domain.model.MarketDay
 import com.fupan.android.domain.model.OperationRecord
-import com.fupan.android.domain.model.UserPrefs
 import com.fupan.android.ui.FupanViewModel
 import com.fupan.android.ui.components.ChartCard
 import com.fupan.android.ui.components.ChartHLine
@@ -78,10 +73,6 @@ fun OperationScreen(viewModel: FupanViewModel) {
     val latestTradingDay by viewModel.latestTradingDay.collectAsStateWithLifecycle()
     val calendar by viewModel.calendarRaw.collectAsStateWithLifecycle()
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
-    val marketDays by viewModel.marketDays.collectAsStateWithLifecycle()
-    val indexDays by viewModel.indexDays.collectAsStateWithLifecycle()
-    val blockDays by viewModel.blockDays.collectAsStateWithLifecycle()
-    val marginDays by viewModel.marginDays.collectAsStateWithLifecycle()
 
     val recordByDate = remember(records) { records.associateBy { it.date } }
     val scoredCount = remember(tableDays, recordByDate) {
@@ -130,10 +121,6 @@ fun OperationScreen(viewModel: FupanViewModel) {
             tableDays = tableDays,
             records = records,
             defaultKind = prefs.trialKind,
-            marketDays = marketDays,
-            indexDays = indexDays,
-            blockDays = blockDays,
-            marginDays = marginDays,
             onDismiss = { dialogDate = null },
         )
     }

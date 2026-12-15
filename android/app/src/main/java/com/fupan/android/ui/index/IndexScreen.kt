@@ -12,9 +12,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -42,7 +44,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fupan.android.domain.logic.Formatters
-import com.fupan.android.domain.model.IndexDay
+import com.fupan.android.domain.model.IndexDayDetail
+import com.fupan.android.domain.model.IndexDaySummary
 import com.fupan.android.ui.FupanViewModel
 import com.fupan.android.ui.components.CellBox
 import com.fupan.android.ui.components.ChartCard
@@ -67,6 +70,7 @@ private data class IndexStockRow(val code: String, val name: String, val type: S
 @Composable
 fun IndexScreen(viewModel: FupanViewModel) {
     val indexMap by viewModel.indexDays.collectAsStateWithLifecycle()
+    val indexDetail by viewModel.indexDetail.collectAsStateWithLifecycle()
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     val prefsLoaded by viewModel.prefsLoaded.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
@@ -87,10 +91,14 @@ fun IndexScreen(viewModel: FupanViewModel) {
         if (limit == null) days else days.takeLast(limit)
     }
     val selected = days.firstOrNull { it.date == selectedDate } ?: days.lastOrNull()
-    val allRows = remember(selected) {
-        if (selected == null) emptyList() else buildList {
-            selected.high.forEach { add(IndexStockRow(it.code, it.name, "创新高")) }
-            selected.low.forEach { add(IndexStockRow(it.code, it.name, "创新低")) }
+    LaunchedEffect(selectedCode, selected?.date) {
+        viewModel.selectIndexDate(selectedCode, selected?.date)
+    }
+    val detail = indexDetail.takeIf { it.code == selectedCode && it.date == selected?.date }
+    val allRows = remember(detail) {
+        if (detail == null) emptyList() else buildList {
+            detail.high.forEach { add(IndexStockRow(it.code, it.name, "创新高")) }
+            detail.low.forEach { add(IndexStockRow(it.code, it.name, "创新低")) }
         }
     }
     val visibleRows = remember(allRows, filter) {
@@ -114,6 +122,7 @@ fun IndexScreen(viewModel: FupanViewModel) {
                 }
                 IndexDetailCard(
                     selected = selected,
+                    detail = detail,
                     rows = visibleRows,
                     filter = filter,
                     onFilterChange = { filter = it },
@@ -169,7 +178,7 @@ fun IndexScreen(viewModel: FupanViewModel) {
 }
 
 @Composable
-private fun IndexTable(days: List<IndexDay>, selectedDate: String?, onSelect: (String) -> Unit) {
+private fun IndexTable(days: List<IndexDaySummary>, selectedDate: String?, onSelect: (String) -> Unit) {
     val rowsDesc = remember(days) { days.asReversed() }
     val scroll = rememberScrollState()
     Column(modifier = Modifier.fillMaxWidth().horizontalScroll(scroll)) {
@@ -183,25 +192,29 @@ private fun IndexTable(days: List<IndexDay>, selectedDate: String?, onSelect: (S
             if (rowsDesc.isEmpty()) {
                 EmptyPlaceholder("暂无该指数数据，请点击右上角立即同步")
             } else {
-                rowsDesc.forEachIndexed { index, d ->
-                    val isSelected = d.date == selectedDate
-                    val bg = when {
-                        isSelected -> Color(0xFFDCE8F6)
-                        index % 2 == 0 -> Color.White
-                        else -> FupanColors.RowOdd
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().height(340.dp),
+                ) {
+                    itemsIndexed(rowsDesc, key = { _, d -> d.date }) { index, d ->
+                        val isSelected = d.date == selectedDate
+                        val bg = when {
+                            isSelected -> Color(0xFFDCE8F6)
+                            index % 2 == 0 -> Color.White
+                            else -> FupanColors.RowOdd
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(bg)
+                                .clickable { onSelect(d.date) },
+                        ) {
+                            CellBox(d.date, 104.dp, background = bg, fontSize = 11.sp, bold = isSelected)
+                            CellBox(d.highCount.toString(), 76.dp, background = bg, color = FupanColors.RedDark)
+                            CellBox(d.lowCount.toString(), 76.dp, background = bg, color = FupanColors.Green)
+                            CellBox(Formatters.two(d.basis), 84.dp, background = bg, color = FupanColors.Blue, bold = true)
+                        }
+                        HorizontalDivider(color = FupanColors.GridLight, thickness = 0.5.dp)
                     }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(bg)
-                            .clickable { onSelect(d.date) },
-                    ) {
-                        CellBox(d.date, 104.dp, background = bg, fontSize = 11.sp, bold = isSelected)
-                        CellBox(d.highCount.toString(), 76.dp, background = bg, color = FupanColors.RedDark)
-                        CellBox(d.lowCount.toString(), 76.dp, background = bg, color = FupanColors.Green)
-                        CellBox(Formatters.two(d.basis), 84.dp, background = bg, color = FupanColors.Blue, bold = true)
-                    }
-                    HorizontalDivider(color = FupanColors.GridLight, thickness = 0.5.dp)
                 }
             }
         }
@@ -210,7 +223,8 @@ private fun IndexTable(days: List<IndexDay>, selectedDate: String?, onSelect: (S
 
 @Composable
 private fun IndexDetailCard(
-    selected: IndexDay?,
+    selected: IndexDaySummary?,
+    detail: IndexDayDetail?,
     rows: List<IndexStockRow>,
     filter: IndexFilter,
     onFilterChange: (IndexFilter) -> Unit,
@@ -218,7 +232,7 @@ private fun IndexDetailCard(
 ) {
     SectionCard(
         title = if (selected == null) "个股明细" else
-            "${selected.date}：创新高 ${selected.high.size} 只 · 创新低 ${selected.low.size} 只",
+            "${selected.date}：创新高 ${selected.highCount} 只 · 创新低 ${selected.lowCount} 只",
         trailing = {
             TextButton(onClick = {
                 if (rows.isNotEmpty()) {
@@ -232,8 +246,8 @@ private fun IndexDetailCard(
             }) { Text("复制", fontSize = 13.sp) }
         },
     ) {
-        val highCount = selected?.high?.size ?: 0
-        val lowCount = selected?.low?.size ?: 0
+        val highCount = selected?.highCount ?: 0
+        val lowCount = selected?.lowCount ?: 0
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             SelectChip("全部", filter == IndexFilter.ALL, { onFilterChange(IndexFilter.ALL) })
             SelectChip("新高 $highCount", filter == IndexFilter.HIGH, { onFilterChange(IndexFilter.HIGH) }, selectedBackground = FupanColors.RedDark)
@@ -252,35 +266,41 @@ private fun IndexDetailCard(
             Text("名称", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).padding(horizontal = 6.dp))
             Text("类型", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(76.dp), textAlign = TextAlign.Center)
         }
-        if (rows.isEmpty()) {
+        if (detail == null) {
+            EmptyPlaceholder("正在加载当日个股明细…")
+        } else if (rows.isEmpty()) {
             EmptyPlaceholder("该筛选下暂无个股")
         } else {
-            rows.forEachIndexed { index, row ->
-                val bg = if (index % 2 == 0) Color.White else FupanColors.RowOdd
-                val typeColor = if (row.type == "创新高") FupanColors.RedDark else FupanColors.Green
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(36.dp).background(bg),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(row.code, fontSize = 12.sp, color = FupanColors.Text, textAlign = TextAlign.Center, modifier = Modifier.width(86.dp))
-                    Text(
-                        row.name,
-                        fontSize = 12.sp,
-                        color = FupanColors.Text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
-                    )
-                    Text(row.type, fontSize = 12.sp, color = typeColor, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.width(76.dp))
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp),
+            ) {
+                itemsIndexed(rows, key = { _, row -> "${row.code}_${row.type}" }) { index, row ->
+                    val bg = if (index % 2 == 0) Color.White else FupanColors.RowOdd
+                    val typeColor = if (row.type == "创新高") FupanColors.RedDark else FupanColors.Green
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(36.dp).background(bg),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(row.code, fontSize = 12.sp, color = FupanColors.Text, textAlign = TextAlign.Center, modifier = Modifier.width(86.dp))
+                        Text(
+                            row.name,
+                            fontSize = 12.sp,
+                            color = FupanColors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+                        )
+                        Text(row.type, fontSize = 12.sp, color = typeColor, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.width(76.dp))
+                    }
+                    HorizontalDivider(color = FupanColors.GridLight, thickness = 0.5.dp)
                 }
-                HorizontalDivider(color = FupanColors.GridLight, thickness = 0.5.dp)
             }
         }
     }
 }
 
 @Composable
-private fun IndexCharts(code: String, days: List<IndexDay>) {
+private fun IndexCharts(code: String, days: List<IndexDaySummary>) {
     val tab = INDEX_TABS.firstOrNull { it.first == code } ?: INDEX_TABS.first()
     val future = tab.third
     val labels = remember(days) { days.map { it.date } }

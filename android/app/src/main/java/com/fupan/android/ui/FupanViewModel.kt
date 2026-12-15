@@ -9,10 +9,12 @@ import com.fupan.android.data.export.ExportFormat
 import com.fupan.android.data.export.ExportModule
 import com.fupan.android.data.repository.FupanRepository
 import com.fupan.android.domain.logic.TradeCalendarLogic
-import com.fupan.android.domain.model.BlockDay
+import com.fupan.android.domain.model.BlockDayNames
+import com.fupan.android.domain.model.BlockDaySummary
 import com.fupan.android.domain.model.ChartPeriod
 import com.fupan.android.domain.model.ExportFile
-import com.fupan.android.domain.model.IndexDay
+import com.fupan.android.domain.model.IndexDayDetail
+import com.fupan.android.domain.model.IndexDaySummary
 import com.fupan.android.domain.model.ManifestInfo
 import com.fupan.android.domain.model.MarginDay
 import com.fupan.android.domain.model.MarketDay
@@ -20,6 +22,7 @@ import com.fupan.android.domain.model.MarketDetailUiState
 import com.fupan.android.domain.model.OperationRecord
 import com.fupan.android.domain.model.SyncOutcome
 import com.fupan.android.domain.model.UserPrefs
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -30,6 +33,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
@@ -45,6 +50,7 @@ data class SyncUiState(
 )
 
 /** 全局 ViewModel：所有页面共享 Room 缓存、同步状态、偏好设置与操作评分。 */
+@OptIn(ExperimentalCoroutinesApi::class)
 class FupanViewModel(private val repo: FupanRepository) : ViewModel() {
     private val shanghai: ZoneId = ZoneId.of("Asia/Shanghai")
     private val initialToday: LocalDate = LocalDate.now(shanghai)
@@ -55,25 +61,25 @@ class FupanViewModel(private val repo: FupanRepository) : ViewModel() {
     val marketDays: StateFlow<List<MarketDay>> =
         repo.marketDays.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val indexDays: StateFlow<Map<String, List<IndexDay>>> = combine(
-        repo.indexDays("000016"),
-        repo.indexDays("000300"),
-        repo.indexDays("932000"),
+    val indexDays: StateFlow<Map<String, List<IndexDaySummary>>> = combine(
+        repo.indexDaySummaries("000016"),
+        repo.indexDaySummaries("000300"),
+        repo.indexDaySummaries("932000"),
     ) { a, b, c ->
         mapOf("000016" to a, "000300" to b, "932000" to c)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
-    val blockDays: StateFlow<List<BlockDay>> =
-        repo.blockDays.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val blockDays: StateFlow<List<BlockDaySummary>> =
+        repo.blockDaySummaries.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val marginDays: StateFlow<List<MarginDay>> =
-        repo.marginDays.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        repo.marginDays.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val records: StateFlow<List<OperationRecord>> =
-        repo.operationRecords.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        repo.operationRecords.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val calendarRaw: StateFlow<List<String>> =
-        repo.calendarDates.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        repo.calendarDates.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val manifest: StateFlow<ManifestInfo?> =
         repo.manifest.stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -84,19 +90,60 @@ class FupanViewModel(private val repo: FupanRepository) : ViewModel() {
     /** 操作评分记录表的交易日（至少最近 20 个交易日，存在更早记录时延伸至最早记录）。 */
     val tableDays: StateFlow<List<LocalDate>> = combine(records, calendarRaw, _today) { recs, cal, day ->
         TradeCalendarLogic.tableDays(recs.map { it.date }, cal, day, 20)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val todayIsTrading: StateFlow<Boolean> = combine(_today, calendarRaw) { day, cal ->
         TradeCalendarLogic.isTradingDay(day, cal)
     }.stateIn(
         viewModelScope,
-        SharingStarted.Eagerly,
+        SharingStarted.WhileSubscribed(5_000),
         TradeCalendarLogic.isTradingDay(initialToday, emptySet<LocalDate>()),
     )
 
     val latestTradingDay: StateFlow<LocalDate> = combine(_today, calendarRaw) { day, cal ->
         TradeCalendarLogic.latestTradingDay(day, cal)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, initialToday)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initialToday)
+
+    // ------------------------------------------------------------------ 选中单日详情（按需 IO 查询）
+    private val indexDetailRequest = MutableStateFlow<Pair<String, String>?>(null)
+    val indexDetail: StateFlow<IndexDayDetail> = indexDetailRequest.flatMapLatest { req ->
+        flow {
+            if (req == null) {
+                emit(IndexDayDetail("", "", emptyList(), emptyList()))
+            } else {
+                val (high, low) = repo.getIndexDayDetail(req.first, req.second)
+                emit(IndexDayDetail(req.first, req.second, high, low))
+            }
+        }
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
+        IndexDayDetail("", "", emptyList(), emptyList()),
+    )
+
+    fun selectIndexDate(code: String, date: String?) {
+        indexDetailRequest.value = if (date == null) null else code to date
+    }
+
+    private val blockDetailRequest = MutableStateFlow<String?>(null)
+    val blockDetail: StateFlow<BlockDayNames> = blockDetailRequest.flatMapLatest { date ->
+        flow {
+            if (date == null) {
+                emit(BlockDayNames("", emptyList(), emptyList()))
+            } else {
+                val (strong, above60) = repo.getBlockDayNames(date)
+                emit(BlockDayNames(date, strong, above60))
+            }
+        }
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
+        BlockDayNames("", emptyList(), emptyList()),
+    )
+
+    fun selectBlockDate(date: String?) {
+        blockDetailRequest.value = date
+    }
 
     private val _syncState = MutableStateFlow(SyncUiState())
     val syncState: StateFlow<SyncUiState> = _syncState.asStateFlow()
@@ -243,6 +290,9 @@ class FupanViewModel(private val repo: FupanRepository) : ViewModel() {
 
     suspend fun buildTableExport(module: ExportModule, format: ExportFormat): ExportFile =
         repo.buildExport(module, format)
+
+    /** 评分弹窗按日加载盘面快照（Room 主键点查，不加载全量行情）。 */
+    suspend fun loadSnapshot(date: String): String = repo.buildSnapshot(date)
 
     companion object {
         fun factory(repo: FupanRepository): ViewModelProvider.Factory = viewModelFactory {

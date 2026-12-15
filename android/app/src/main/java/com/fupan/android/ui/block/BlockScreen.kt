@@ -17,11 +17,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,7 +35,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.fupan.android.domain.model.BlockDay
+import com.fupan.android.domain.model.BlockDayNames
+import com.fupan.android.domain.model.BlockDaySummary
 import com.fupan.android.ui.FupanViewModel
 import com.fupan.android.ui.components.CellBox
 import com.fupan.android.ui.components.ChartCard
@@ -47,9 +50,14 @@ import com.fupan.android.ui.theme.FupanColors
 @Composable
 fun BlockScreen(viewModel: FupanViewModel) {
     val days by viewModel.blockDays.collectAsStateWithLifecycle()
+    val blockDetail by viewModel.blockDetail.collectAsStateWithLifecycle()
     val prefs by viewModel.prefs.collectAsStateWithLifecycle()
     var selectedDate by remember { mutableStateOf<String?>(null) }
     val selected = days.firstOrNull { it.date == selectedDate } ?: days.lastOrNull()
+    LaunchedEffect(selected?.date) {
+        viewModel.selectBlockDate(selected?.date)
+    }
+    val names = blockDetail.takeIf { it.date == selected?.date }
     val chartDays = remember(days, prefs.chartPeriod) {
         val limit = prefs.chartPeriod.days
         if (limit == null) days else days.takeLast(limit)
@@ -62,7 +70,7 @@ fun BlockScreen(viewModel: FupanViewModel) {
                 SectionCard(title = "每日统计（点击日期联动板块名单）") {
                     BlockTable(days = days, selectedDate = selected?.date, onSelect = { selectedDate = it })
                 }
-                BlockNames(selected = selected)
+                BlockNames(selected = selected, names = names)
             }
         }
         val right: @Composable () -> Unit = {
@@ -94,7 +102,7 @@ fun BlockScreen(viewModel: FupanViewModel) {
 }
 
 @Composable
-private fun BlockTable(days: List<BlockDay>, selectedDate: String?, onSelect: (String) -> Unit) {
+private fun BlockTable(days: List<BlockDaySummary>, selectedDate: String?, onSelect: (String) -> Unit) {
     val rowsDesc = remember(days) { days.asReversed() }
     val scroll = rememberScrollState()
     Column(modifier = Modifier.fillMaxWidth().horizontalScroll(scroll)) {
@@ -107,21 +115,25 @@ private fun BlockTable(days: List<BlockDay>, selectedDate: String?, onSelect: (S
             if (rowsDesc.isEmpty()) {
                 EmptyPlaceholder("暂无板块数据，请点击右上角立即同步")
             } else {
-                rowsDesc.forEachIndexed { index, d ->
-                    val isSelected = d.date == selectedDate
-                    val bg = when {
-                        isSelected -> Color(0xFFDCE8F6)
-                        index % 2 == 0 -> Color.White
-                        else -> FupanColors.RowOdd
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().height(340.dp),
+                ) {
+                    itemsIndexed(rowsDesc, key = { _, d -> d.date }) { index, d ->
+                        val isSelected = d.date == selectedDate
+                        val bg = when {
+                            isSelected -> Color(0xFFDCE8F6)
+                            index % 2 == 0 -> Color.White
+                            else -> FupanColors.RowOdd
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().background(bg).clickable { onSelect(d.date) },
+                        ) {
+                            CellBox(d.date, 100.dp, background = bg, fontSize = 11.sp, bold = isSelected)
+                            CellBox(d.obvStrong.toString(), 132.dp, background = bg, color = FupanColors.Blue, bold = true, fontSize = 13.sp)
+                            CellBox(d.obvStrongAbove60.toString(), 116.dp, background = bg, color = FupanColors.Amber, bold = true, fontSize = 13.sp)
+                        }
+                        HorizontalDivider(color = FupanColors.GridLight, thickness = 0.5.dp)
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth().background(bg).clickable { onSelect(d.date) },
-                    ) {
-                        CellBox(d.date, 100.dp, background = bg, fontSize = 11.sp, bold = isSelected)
-                        CellBox(d.obvStrong.toString(), 132.dp, background = bg, color = FupanColors.Blue, bold = true, fontSize = 13.sp)
-                        CellBox(d.obvStrongAbove60.toString(), 116.dp, background = bg, color = FupanColors.Amber, bold = true, fontSize = 13.sp)
-                    }
-                    HorizontalDivider(color = FupanColors.GridLight, thickness = 0.5.dp)
                 }
             }
         }
@@ -130,7 +142,7 @@ private fun BlockTable(days: List<BlockDay>, selectedDate: String?, onSelect: (S
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun BlockNames(selected: BlockDay?) {
+private fun BlockNames(selected: BlockDaySummary?, names: BlockDayNames?) {
     SectionCard(
         title = if (selected == null) "板块名单" else "${selected.date} 板块名单",
     ) {
@@ -138,18 +150,20 @@ private fun BlockNames(selected: BlockDay?) {
             EmptyPlaceholder("点击上方交易日查看当日强势板块与被剔除板块")
             return@SectionCard
         }
+        val strongNames = names?.strongNames.orEmpty()
+        val above60Names = names?.above60Names.orEmpty()
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             NameColumn(
                 title = "OBV强势板块(剔除60日线)",
-                count = selected.strongNames.size,
-                names = selected.strongNames,
+                count = selected.obvStrong,
+                names = strongNames,
                 accent = FupanColors.Blue,
                 modifier = Modifier.weight(1f),
             )
             NameColumn(
                 title = "被剔除板块(站上60日线)",
-                count = selected.above60Names.size,
-                names = selected.above60Names,
+                count = selected.obvStrongAbove60,
+                names = above60Names,
                 accent = FupanColors.Amber,
                 modifier = Modifier.weight(1f),
             )
@@ -200,7 +214,7 @@ private fun NameColumn(
 }
 
 @Composable
-private fun BlockCharts(days: List<BlockDay>) {
+private fun BlockCharts(days: List<BlockDaySummary>) {
     val labels = remember(days) { days.map { it.date } }
     val strongValues = remember(days) { days.map { it.obvStrong.toFloat() } }
     val aboveValues = remember(days) { days.map { it.obvStrongAbove60.toFloat() } }

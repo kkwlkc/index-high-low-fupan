@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -79,6 +80,10 @@ fun ReviewLineChart(
     val density = LocalDensity.current
     val leftPx = with(density) { 46.dp.toPx() }
     val rightPx = with(density) { 12.dp.toPx() }
+    val paints = remember(density) { ChartPaints(density) }
+    val yBounds = remember(labels, series, floorZero, boldZero, yRange, hLines) {
+        computeYRange(series, floorZero, boldZero, yRange, hLines)
+    }
 
     Box(
         modifier = modifier
@@ -119,13 +124,110 @@ fun ReviewLineChart(
                 selectedIndex = selectedIndex,
                 leftPx = leftPx,
                 rightPx = rightPx,
-                floorZero = floorZero,
+                yBounds = yBounds,
+                paints = paints,
                 boldZero = boldZero,
-                yRange = yRange,
                 hLines = hLines,
             )
         }
     }
+}
+
+private data class YAxisBounds(val min: Float, val max: Float)
+
+private class ChartPaints(density: Density) {
+    val emptyPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = FupanColors.TextSecondary.toArgb()
+        textSize = with(density) { 12.sp.toPx() }
+        textAlign = AndroidPaint.Align.CENTER
+    }
+    val yPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = FupanColors.TextSecondary.toArgb()
+        textSize = with(density) { 10.sp.toPx() }
+        textAlign = AndroidPaint.Align.RIGHT
+    }
+    val xPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = FupanColors.TextSecondary.toArgb()
+        textSize = with(density) { 10.sp.toPx() }
+    }
+    val hLineText = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        textSize = with(density) { 10.sp.toPx() }
+        textAlign = AndroidPaint.Align.LEFT
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    val zeroPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = FupanColors.DarkGray.toArgb()
+        textSize = with(density) { 11.sp.toPx() }
+        textAlign = AndroidPaint.Align.RIGHT
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    val valuePaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        textSize = with(density) { 10.sp.toPx() }
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    val readoutPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        textSize = with(density) { 10.5.sp.toPx() }
+    }
+}
+
+private fun computeYRange(
+    series: List<ChartSeries>,
+    floorZero: Boolean,
+    boldZero: Boolean,
+    yRange: ClosedFloatingPointRange<Float>?,
+    hLines: List<ChartHLine>,
+): YAxisBounds? {
+    val finite = ArrayList<Float>()
+    series.forEach { s -> s.values.forEach { v -> if (v != null && v.isFinite()) finite.add(v) } }
+    if (finite.isEmpty()) return null
+    if (yRange != null && yRange.endInclusive > yRange.start) {
+        return YAxisBounds(yRange.start, yRange.endInclusive)
+    }
+    var lo = finite.minOrNull() ?: 0f
+    var hi = finite.maxOrNull() ?: 1f
+    hLines.forEach {
+        lo = min(lo, it.y)
+        hi = max(hi, it.y)
+    }
+    if (floorZero) lo = 0f
+    if (boldZero) {
+        lo = min(lo, 0f)
+        hi = max(hi, 0f)
+    }
+    if (hi - lo < 1e-6f) {
+        if (floorZero && !boldZero) {
+            lo = 0f
+            hi = 1f
+        } else if (boldZero) {
+            if (lo >= 0f) {
+                lo = 0f
+                hi = 1f
+            } else {
+                hi = 0f
+                lo -= 1f
+            }
+        } else {
+            lo -= 1f
+            hi += 1f
+        }
+    } else {
+        val pad = (hi - lo) * 0.08f
+        when {
+            floorZero -> {
+                lo = 0f
+                hi += pad
+            }
+            boldZero -> {
+                if (lo < 0f) lo -= pad
+                if (hi > 0f) hi += pad
+            }
+            else -> {
+                lo -= pad
+                hi += pad
+            }
+        }
+    }
+    return YAxisBounds(lo, hi)
 }
 
 private fun DrawScope.drawReviewChart(
@@ -134,9 +236,9 @@ private fun DrawScope.drawReviewChart(
     selectedIndex: Int?,
     leftPx: Float,
     rightPx: Float,
-    floorZero: Boolean,
+    yBounds: YAxisBounds?,
+    paints: ChartPaints,
     boldZero: Boolean,
-    yRange: ClosedFloatingPointRange<Float>?,
     hLines: List<ChartHLine>,
 ) {
     val topPx = 12.dp.toPx()
@@ -147,15 +249,8 @@ private fun DrawScope.drawReviewChart(
     val plotH = size.height - topPx - bottomPx
     if (plotW <= 1f || plotH <= 1f) return
 
-    val emptyPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-        color = FupanColors.TextSecondary.toArgb()
-        textSize = 12.sp.toPx()
-        textAlign = AndroidPaint.Align.CENTER
-    }
-
-    val finite = ArrayList<Float>()
-    series.forEach { s -> s.values.forEach { v -> if (v != null && v.isFinite()) finite.add(v) } }
-    if (labels.isEmpty() || finite.isEmpty()) {
+    val emptyPaint = paints.emptyPaint
+    if (labels.isEmpty() || yBounds == null) {
         drawContext.canvas.nativeCanvas.drawText(
             "暂无数据",
             plotLeft + plotW / 2f,
@@ -165,60 +260,9 @@ private fun DrawScope.drawReviewChart(
         return
     }
 
-    // ---------------- 纵轴范围 ----------------
-    var yMin: Float
-    var yMax: Float
-    if (yRange != null && yRange.endInclusive > yRange.start) {
-        yMin = yRange.start
-        yMax = yRange.endInclusive
-    } else {
-        var lo = finite.minOrNull() ?: 0f
-        var hi = finite.maxOrNull() ?: 1f
-        hLines.forEach {
-            lo = min(lo, it.y)
-            hi = max(hi, it.y)
-        }
-        if (floorZero) lo = 0f
-        if (boldZero) {
-            lo = min(lo, 0f)
-            hi = max(hi, 0f)
-        }
-        if (hi - lo < 1e-6f) {
-            if (floorZero && !boldZero) {
-                lo = 0f
-                hi = 1f
-            } else if (boldZero) {
-                if (lo >= 0f) {
-                    lo = 0f
-                    hi = 1f
-                } else {
-                    hi = 0f
-                    lo -= 1f
-                }
-            } else {
-                lo -= 1f
-                hi += 1f
-            }
-        } else {
-            val pad = (hi - lo) * 0.08f
-            when {
-                floorZero -> {
-                    lo = 0f
-                    hi += pad
-                }
-                boldZero -> {
-                    if (lo < 0f) lo -= pad
-                    if (hi > 0f) hi += pad
-                }
-                else -> {
-                    lo -= pad
-                    hi += pad
-                }
-            }
-        }
-        yMin = lo
-        yMax = hi
-    }
+    // ---------------- 纵轴范围（已在 remember 中预计算缓存） ----------------
+    val yMin = yBounds.min
+    val yMax = yBounds.max
     val span = (yMax - yMin).takeIf { it > 1e-9f } ?: 1f
     fun xOf(index: Int): Float =
         if (labels.size <= 1) plotLeft + plotW / 2f
@@ -230,15 +274,11 @@ private fun DrawScope.drawReviewChart(
     val gridStroke = 1.dp.toPx()
     val gridColor = FupanColors.GridLight
     val axisText = FupanColors.TextSecondary.toArgb()
-    val yPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-        color = axisText
-        textSize = 10.sp.toPx()
-        textAlign = AndroidPaint.Align.RIGHT
-    }
-    val xPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-        color = axisText
-        textSize = 10.sp.toPx()
-    }
+    val yPaint = paints.yPaint
+    yPaint.color = axisText
+    yPaint.textAlign = AndroidPaint.Align.RIGHT
+    val xPaint = paints.xPaint
+    xPaint.color = axisText
     for (k in 0..4) {
         val value = yMax - span * k / 4f
         val y = plotTop + plotH * k / 4f
@@ -271,11 +311,7 @@ private fun DrawScope.drawReviewChart(
     }
 
     // ---------------- 水平阈值虚线（hLines） ----------------
-    val hLineText = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-        textSize = 10.sp.toPx()
-        textAlign = AndroidPaint.Align.LEFT
-        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-    }
+    val hLineText = paints.hLineText
     for (h in hLines) {
         if (h.y < yMin - 1e-4f || h.y > yMax + 1e-4f) continue
         val y = yOf(h.y)
@@ -300,12 +336,9 @@ private fun DrawScope.drawReviewChart(
             end = Offset(plotLeft + plotW, zeroY),
             strokeWidth = 2.4.dp.toPx(),
         )
-        val zeroPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-            color = FupanColors.DarkGray.toArgb()
-            textSize = 11.sp.toPx()
-            textAlign = AndroidPaint.Align.RIGHT
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        }
+        val zeroPaint = paints.zeroPaint
+        zeroPaint.color = FupanColors.DarkGray.toArgb()
+        zeroPaint.textAlign = AndroidPaint.Align.RIGHT
         // 用白色小底块遮住普通 "0" 刻度，再绘制加粗 0 标签
         drawRect(
             color = Color.White,
@@ -320,26 +353,32 @@ private fun DrawScope.drawReviewChart(
         )
     }
 
-    // ---------------- 面积填充与平滑折线 ----------------
+    // ---------------- 面积填充与折线（点数 > 120 时改用 lineTo 折线，保证 60fps） ----------------
     val zeroBaselineY = if (yMin <= 0f && 0f <= yMax) yOf(0f) else plotTop + plotH
+    val smooth = labels.size <= 120
     for (s in series) {
-        val segments = smoothSegments(s.values, labels.size, ::xOf, ::yOf)
+        val segments = smoothSegments(s.values, labels.size, smooth, ::xOf, ::yOf)
         if (s.area) {
             for (seg in segments) {
                 val pts = seg.points
                 if (pts.size < 2) continue
-                // 独立构造闭合填充路径：从基线起，沿同一组三次贝塞尔曲线到末点，再回到基线
                 val fill = Path()
                 fill.moveTo(pts.first().x, zeroBaselineY)
                 fill.lineTo(pts.first().x, pts.first().y)
-                for (i in 0 until pts.size - 1) {
-                    val p0 = pts[(i - 1).coerceAtLeast(0)]
-                    val p1 = pts[i]
-                    val p2 = pts[i + 1]
-                    val p3 = pts[(i + 2).coerceAtMost(pts.lastIndex)]
-                    val c1 = Offset(p1.x + (p2.x - p0.x) / 6f, p1.y + (p2.y - p0.y) / 6f)
-                    val c2 = Offset(p2.x - (p3.x - p1.x) / 6f, p2.y - (p3.y - p1.y) / 6f)
-                    fill.cubicTo(c1.x, c1.y, c2.x, c2.y, p2.x, p2.y)
+                if (smooth) {
+                    for (i in 0 until pts.size - 1) {
+                        val p0 = pts[(i - 1).coerceAtLeast(0)]
+                        val p1 = pts[i]
+                        val p2 = pts[i + 1]
+                        val p3 = pts[(i + 2).coerceAtMost(pts.lastIndex)]
+                        val c1 = Offset(p1.x + (p2.x - p0.x) / 6f, p1.y + (p2.y - p0.y) / 6f)
+                        val c2 = Offset(p2.x - (p3.x - p1.x) / 6f, p2.y - (p3.y - p1.y) / 6f)
+                        fill.cubicTo(c1.x, c1.y, c2.x, c2.y, p2.x, p2.y)
+                    }
+                } else {
+                    for (i in 1 until pts.size) {
+                        fill.lineTo(pts[i].x, pts[i].y)
+                    }
                 }
                 fill.lineTo(pts.last().x, zeroBaselineY)
                 fill.close()
@@ -364,10 +403,7 @@ private fun DrawScope.drawReviewChart(
     }
 
     // ---------------- 末点高亮（白描边实心圆）+ 最新数值标签 ----------------
-    val valuePaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
-        textSize = 10.sp.toPx()
-        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-    }
+    val valuePaint = paints.valuePaint
     series.forEach { s ->
         val idx = s.values.indices.lastOrNull { it < labels.size && s.values[it]?.isFinite() == true } ?: return@forEach
         val v = s.values[idx]!!
@@ -407,7 +443,7 @@ private fun DrawScope.drawReviewChart(
         val panelPadH = 8.dp.toPx()
         val panelPadV = 6.dp.toPx()
         val lineH = 15.dp.toPx()
-        val readoutPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply { textSize = 10.5.sp.toPx() }
+        val readoutPaint = paints.readoutPaint
         val panelLines = ArrayList<Pair<String, Color>>()
         panelLines.add(labels[sel] to FupanColors.Text)
         for (s in series) {
@@ -457,6 +493,7 @@ private data class SmoothSegment(val points: List<Offset>, val path: Path)
 private fun smoothSegments(
     rawValues: List<Float?>,
     count: Int,
+    smooth: Boolean,
     xOf: (Int) -> Float,
     yOf: (Float) -> Float,
 ): List<SmoothSegment> {
@@ -468,14 +505,20 @@ private fun smoothSegments(
         val path = Path()
         path.moveTo(pts[0].x, pts[0].y)
         if (pts.size >= 2) {
-            for (i in 0 until pts.size - 1) {
-                val p0 = pts[(i - 1).coerceAtLeast(0)]
-                val p1 = pts[i]
-                val p2 = pts[i + 1]
-                val p3 = pts[(i + 2).coerceAtMost(pts.lastIndex)]
-                val c1 = Offset(p1.x + (p2.x - p0.x) / 6f, p1.y + (p2.y - p0.y) / 6f)
-                val c2 = Offset(p2.x - (p3.x - p1.x) / 6f, p2.y - (p3.y - p1.y) / 6f)
-                path.cubicTo(c1.x, c1.y, c2.x, c2.y, p2.x, p2.y)
+            if (smooth) {
+                for (i in 0 until pts.size - 1) {
+                    val p0 = pts[(i - 1).coerceAtLeast(0)]
+                    val p1 = pts[i]
+                    val p2 = pts[i + 1]
+                    val p3 = pts[(i + 2).coerceAtMost(pts.lastIndex)]
+                    val c1 = Offset(p1.x + (p2.x - p0.x) / 6f, p1.y + (p2.y - p0.y) / 6f)
+                    val c2 = Offset(p2.x - (p3.x - p1.x) / 6f, p2.y - (p3.y - p1.y) / 6f)
+                    path.cubicTo(c1.x, c1.y, c2.x, c2.y, p2.x, p2.y)
+                }
+            } else {
+                for (i in 1 until pts.size) {
+                    path.lineTo(pts[i].x, pts[i].y)
+                }
             }
         }
         out.add(SmoothSegment(pts, path))

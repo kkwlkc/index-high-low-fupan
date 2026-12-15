@@ -38,14 +38,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.fupan.android.domain.logic.MarketSnapshotBuilder
 import com.fupan.android.domain.logic.ScoreRules
 import com.fupan.android.domain.logic.ScoreTier
 import com.fupan.android.domain.logic.TradeCalendarLogic
-import com.fupan.android.domain.model.BlockDay
-import com.fupan.android.domain.model.IndexDay
-import com.fupan.android.domain.model.MarginDay
-import com.fupan.android.domain.model.MarketDay
 import com.fupan.android.domain.model.OperationRecord
 import com.fupan.android.ui.FupanViewModel
 import com.fupan.android.ui.components.Pill
@@ -67,10 +62,6 @@ fun ScoreDialog(
     tableDays: List<LocalDate>,
     records: List<OperationRecord>,
     defaultKind: String,
-    marketDays: List<MarketDay>,
-    indexDays: Map<String, List<IndexDay>>,
-    blockDays: List<BlockDay>,
-    marginDays: List<MarginDay>,
     onDismiss: () -> Unit,
 ) {
     val days = remember(tableDays, initialDate) {
@@ -120,15 +111,9 @@ fun ScoreDialog(
     val partialTotal = ScoreRules.partialTotal(scores)
     val dirty = scores != origScores || kind != origKind
 
-    val snapshot = remember(currentDate, marketDays, indexDays, blockDays, marginDays) {
-        MarketSnapshotBuilder.build(
-            date = currentDate,
-            market = marketDays.firstOrNull { it.date == currentDate },
-            hs300 = indexDays["000300"]?.firstOrNull { it.date == currentDate },
-            zz2000 = indexDays["932000"]?.firstOrNull { it.date == currentDate },
-            block = blockDays.firstOrNull { it.date == currentDate },
-            margin = marginDays.firstOrNull { it.date == currentDate },
-        )
+    var snapshot by remember(currentDate) { mutableStateOf("正在读取当日盘面快照…") }
+    LaunchedEffect(currentDate) {
+        snapshot = viewModel.loadSnapshot(currentDate)
     }
 
     fun saveThen(onSaved: () -> Unit) {

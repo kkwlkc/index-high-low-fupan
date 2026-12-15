@@ -4,6 +4,8 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import com.fupan.android.domain.model.BlockDaySummary
+import com.fupan.android.domain.model.IndexDaySummary
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -14,6 +16,9 @@ interface FupanDao {
 
     @Query("SELECT * FROM market_days ORDER BY date ASC")
     suspend fun getMarketDays(): List<MarketDayEntity>
+
+    @Query("SELECT * FROM market_days WHERE date = :date LIMIT 1")
+    suspend fun getMarketDay(date: String): MarketDayEntity?
 
     @Query("DELETE FROM market_days")
     suspend fun clearMarketDays()
@@ -32,8 +37,15 @@ interface FupanDao {
     suspend fun insertMarketDetail(items: List<MarketDetailEntity>)
 
     // ---------------- 指数 ----------------
-    @Query("SELECT * FROM index_days WHERE index_code = :code ORDER BY date ASC")
-    fun observeIndexDays(code: String): Flow<List<IndexDayEntity>>
+    /** 列表流只读轻量投影，禁止 SELECT * 读取 high_json / low_json。 */
+    @Query("SELECT index_code, date, high_count, low_count, basis FROM index_days WHERE index_code = :code ORDER BY date ASC")
+    fun observeIndexDaySummaries(code: String): Flow<List<IndexDaySummary>>
+
+    @Query("SELECT index_code, date, high_count, low_count, basis FROM index_days WHERE index_code = :code AND date = :date LIMIT 1")
+    suspend fun getIndexDaySummary(code: String, date: String): IndexDaySummary?
+
+    @Query("SELECT * FROM index_days WHERE index_code = :code AND date = :date LIMIT 1")
+    suspend fun getIndexDay(code: String, date: String): IndexDayEntity?
 
     @Query("SELECT * FROM index_days ORDER BY index_code ASC, date ASC")
     suspend fun getAllIndexDays(): List<IndexDayEntity>
@@ -45,8 +57,15 @@ interface FupanDao {
     suspend fun insertIndexDays(items: List<IndexDayEntity>)
 
     // ---------------- 板块 ----------------
-    @Query("SELECT * FROM block_days ORDER BY date ASC")
-    fun observeBlockDays(): Flow<List<BlockDayEntity>>
+    /** 列表流只读轻量投影，禁止 SELECT * 读取强/弱板块名单 JSON。 */
+    @Query("SELECT date, obv_strong, obv_strong_above60 FROM block_days ORDER BY date ASC")
+    fun observeBlockDaySummaries(): Flow<List<BlockDaySummary>>
+
+    @Query("SELECT date, obv_strong, obv_strong_above60 FROM block_days WHERE date = :date LIMIT 1")
+    suspend fun getBlockDaySummary(date: String): BlockDaySummary?
+
+    @Query("SELECT * FROM block_days WHERE date = :date LIMIT 1")
+    suspend fun getBlockDay(date: String): BlockDayEntity?
 
     @Query("SELECT * FROM block_days ORDER BY date ASC")
     suspend fun getBlockDays(): List<BlockDayEntity>
@@ -63,6 +82,9 @@ interface FupanDao {
 
     @Query("SELECT * FROM margin_days ORDER BY date ASC")
     suspend fun getMarginDays(): List<MarginDayEntity>
+
+    @Query("SELECT * FROM margin_days WHERE date = :date LIMIT 1")
+    suspend fun getMarginDay(date: String): MarginDayEntity?
 
     @Query("DELETE FROM margin_days")
     suspend fun clearMarginDays()

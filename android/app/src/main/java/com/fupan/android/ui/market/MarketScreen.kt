@@ -160,6 +160,27 @@ fun MarketScreen(viewModel: FupanViewModel) {
 
 @Composable
 private fun MarketCharts(days: List<MarketDay>) {
+    val labels = remember(days) { days.map { it.date } }
+    val highLbValues = remember(days) { days.map { it.highLb.toFloat() } }
+    val lbValues = remember(days) { days.map { it.lb.toFloat() } }
+    val highLbSeries = remember(days) {
+        listOf(
+            ChartSeries(
+                name = "最高板",
+                color = FupanColors.ChartRed,
+                values = highLbValues,
+            ),
+        )
+    }
+    val lbSeries = remember(days) {
+        listOf(
+            ChartSeries(
+                name = "连板",
+                color = FupanColors.ChartBlue,
+                values = lbValues,
+            ),
+        )
+    }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         ChartCard(
             title = "最高板（非ST）",
@@ -169,14 +190,8 @@ private fun MarketCharts(days: List<MarketDay>) {
                 EmptyPlaceholder("暂无数据，请点击右上角立即同步", modifier = Modifier.height(150.dp))
             } else {
                 ReviewLineChart(
-                    labels = days.map { it.date },
-                    series = listOf(
-                        ChartSeries(
-                            name = "最高板",
-                            color = FupanColors.ChartRed,
-                            values = days.map { it.highLb.toFloat() },
-                        ),
-                    ),
+                    labels = labels,
+                    series = highLbSeries,
                     floorZero = true,
                     height = 168.dp,
                 )
@@ -190,14 +205,8 @@ private fun MarketCharts(days: List<MarketDay>) {
                 EmptyPlaceholder("暂无数据，请点击右上角立即同步", modifier = Modifier.height(150.dp))
             } else {
                 ReviewLineChart(
-                    labels = days.map { it.date },
-                    series = listOf(
-                        ChartSeries(
-                            name = "连板",
-                            color = FupanColors.ChartBlue,
-                            values = days.map { it.lb.toFloat() },
-                        ),
-                    ),
+                    labels = labels,
+                    series = lbSeries,
                     floorZero = true,
                     height = 168.dp,
                 )
@@ -247,47 +256,51 @@ private fun MarketTable(days: List<MarketDay>, onRowClick: (String) -> Unit) {
         if (rowsDesc.isEmpty()) {
             EmptyPlaceholder("暂无大盘数据，请点击右上角立即同步")
         } else {
-            rowsDesc.forEachIndexed { index, day ->
-                val prevVol = rowsDesc.getOrNull(index + 1)?.amount
-                val baseBg = if (index % 2 == 0) Color.White else FupanColors.RowOdd
-                val volColor = when {
-                    day.amount == null || prevVol == null -> FupanColors.Text
-                    day.amount > prevVol -> FupanColors.Red
-                    day.amount < prevVol -> FupanColors.Green
-                    else -> FupanColors.Text
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(baseBg)
-                        .clickable { onRowClick(day.date) },
-                ) {
-                    CellBox(day.date, 92.dp, background = baseBg, fontSize = 11.sp, bold = true)
-                    Row(modifier = Modifier.weight(1f).horizontalScroll(scroll)) {
-                        CellBox(Formatters.two(day.amount), W_VOL, background = baseBg, color = volColor)
-                        CellBox(
-                            day.red.toString(), W_RED,
-                            background = if (day.red > 3000) FupanColors.RedBg else baseBg,
-                        )
-                        CellBox(
-                            day.green.toString(), W_GREEN,
-                            background = if (day.green > 3000) FupanColors.GreenBg else baseBg,
-                        )
-                        CellBox(day.zt.toString(), W_ZT, background = baseBg)
-                        CellBox(day.fzt.toString(), W_FZT, background = baseBg, color = FupanColors.Red, bold = true)
-                        CellBox(day.dt.toString(), W_DT, background = baseBg, color = FupanColors.Green, bold = true)
-                        CellBox(day.zhaban.toString(), W_ZB, background = baseBg, color = FupanColors.Amber)
-                        CellBox(day.lb.toString(), W_LB, background = FupanColors.YellowBg, bold = true)
-                        CellBox(day.lb2.toString(), W_LB2, background = baseBg)
-                        CellBox(day.lb3.toString(), W_LB3, background = baseBg)
-                        CellBox(day.lb3p.toString(), W_LB3P, background = baseBg)
-                        CellBox(
-                            day.highLb.toString(), W_HIGH,
-                            background = baseBg, color = FupanColors.RedDark, bold = true,
-                        )
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().height(340.dp),
+            ) {
+                itemsIndexed(rowsDesc, key = { _, d -> d.date }) { index, day ->
+                    val prevVol = rowsDesc.getOrNull(index + 1)?.amount
+                    val baseBg = if (index % 2 == 0) Color.White else FupanColors.RowOdd
+                    val volColor = when {
+                        day.amount == null || prevVol == null -> FupanColors.Text
+                        day.amount > prevVol -> FupanColors.Red
+                        day.amount < prevVol -> FupanColors.Green
+                        else -> FupanColors.Text
                     }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(baseBg)
+                            .clickable { onRowClick(day.date) },
+                    ) {
+                        CellBox(day.date, 92.dp, background = baseBg, fontSize = 11.sp, bold = true)
+                        Row(modifier = Modifier.weight(1f).horizontalScroll(scroll)) {
+                            CellBox(Formatters.two(day.amount), W_VOL, background = baseBg, color = volColor)
+                            CellBox(
+                                day.red.toString(), W_RED,
+                                background = if (day.red > 3000) FupanColors.RedBg else baseBg,
+                            )
+                            CellBox(
+                                day.green.toString(), W_GREEN,
+                                background = if (day.green > 3000) FupanColors.GreenBg else baseBg,
+                            )
+                            CellBox(day.zt.toString(), W_ZT, background = baseBg)
+                            CellBox(day.fzt.toString(), W_FZT, background = baseBg, color = FupanColors.Red, bold = true)
+                            CellBox(day.dt.toString(), W_DT, background = baseBg, color = FupanColors.Green, bold = true)
+                            CellBox(day.zhaban.toString(), W_ZB, background = baseBg, color = FupanColors.Amber)
+                            CellBox(day.lb.toString(), W_LB, background = FupanColors.YellowBg, bold = true)
+                            CellBox(day.lb2.toString(), W_LB2, background = baseBg)
+                            CellBox(day.lb3.toString(), W_LB3, background = baseBg)
+                            CellBox(day.lb3p.toString(), W_LB3P, background = baseBg)
+                            CellBox(
+                                day.highLb.toString(), W_HIGH,
+                                background = baseBg, color = FupanColors.RedDark, bold = true,
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = FupanColors.GridLight, thickness = 0.5.dp)
                 }
-                HorizontalDivider(color = FupanColors.GridLight, thickness = 0.5.dp)
             }
         }
     }
