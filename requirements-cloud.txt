@@ -1,7 +1,10 @@
 # GitHub Actions 云端每日更新引擎所需依赖（Windows runner，Python 3.12）
+# 精确锁定到桌面端已验证的版本：
+#  - thsdk>=2.0 已改为全新 API（不再导出 THS），core/ 只兼容 1.7.18
+#  - akshare 新版交易日历接口行为变化，1.18.49 为本地验证可用版本
 # thsdk 在 Windows 上原生调用其自带 hq.dll，必须使用 windows-latest。
-akshare>=1.18.49
-pandas>=2.2
-numpy>=2.0
-requests>=2.32
-thsdk>=1.7.18
+akshare==1.18.49
+pandas==3.0.2
+numpy==2.4.4
+requests==2.33.1
+thsdk==1.7.18

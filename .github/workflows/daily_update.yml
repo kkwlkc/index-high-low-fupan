@@ -55,6 +55,17 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-cloud.txt
 
+      - name: Preflight dependency check
+        run: |
+          python - <<'PY'
+          import akshare as ak
+          from thsdk import THS
+          df = ak.tool_trade_date_hist_sina()
+          dates = df['trade_date'].astype(str).str[:10].tolist()
+          assert len(dates) > 1000, '交易日历异常'
+          print(f'preflight OK: THS={THS.__name__} akshare={ak.__version__} calendar={len(dates)} last={dates[-1]}')
+          PY
+
       - name: Determine update stage
         env:
           # 通过环境变量传入表达式，避免在 run 脚本中直接拼接事件输入（防脚本注入）
