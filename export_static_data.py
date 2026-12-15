@@ -277,19 +277,24 @@ class StaticDataExporter:
             if res is not None:
                 self._results['market'] = res
 
-            # 3) 90 个行业板块 OBV 强势统计（含 thsdk 当日补齐）
+            # 3) 90 个行业板块 OBV 强势统计：非强制时优先走 thsdk 当日增量补齐（约 2 秒），
+            #    若存在多日缺口或补点失败，核心内部会自动回退到 akshare 全量重建。
             res = self._attempt(
-                'block', lambda: srv.get_block_obv_daily(force=True),
+                'block', lambda: srv.get_block_obv_daily(force=bool(force)),
                 keep=lambda r: isinstance(r, dict) and isinstance(r.get('days'), list))
             if res is not None:
                 self._results['block'] = res
 
-            # 4) 三大指数：成分股增量 + 新高新低。
-            #    全量阶段直接用最新基差；收盘首轮基差走缓存，17:00 再由 basis 阶段补齐远月。
-            self._refresh_indexes(refresh_basis=(stage in ('auto', 'all')))
+            # 4) 三大指数：优先用批量快照补齐当日 1 天 K 线/后复权（除权股自动回退 thsdk），
+            #    将原本 4700 次串行拉取压缩到数秒；全量阶段带基差，收盘首轮基差 17:00 补齐。
+            self._refresh_indexes(
+                refresh_basis=(stage in ('auto', 'all')),
+                force=bool(force),
+                basis_only=False)
 
         if stage == 'basis':
-            self._refresh_indexes(refresh_basis=True)
+            # 17:00 仅补齐股指期货基差：复用已缓存的成分股 K 线与快照，不再重拉 2350 只股票
+            self._refresh_indexes(refresh_basis=True, force=bool(force), basis_only=True)
 
         if stage in ('auto', 'all', 'margin'):
             res = self._attempt(
@@ -298,12 +303,216 @@ class StaticDataExporter:
             if res is not None:
                 self._results['margin'] = res
 
-    def _refresh_indexes(self, refresh_basis: bool) -> None:
+    @staticmethod
+    def _ths_to_tx_symbol(ths_code: str) -> Optional[str]:
+        s = str(ths_code or '').strip().upper()
+        if len(s) < 6:
+            return None
+        digits = s[-6:]
+        if not digits.isdigit():
+            return None
+        if s.startswith('USHA') or digits.startswith(('60', '68', '50', '51', '56', '58')):
+            return 'sh' + digits
+        if s.startswith('USZA') or digits.startswith(('00', '30', '15', '16')):
+            return 'sz' + digits
+        if s.startswith('USTM') or digits.startswith(('8', '4', '92')):
+            return 'bj' + digits
+        return None
+
+    def _fetch_tx_quotes_batch(self, ths_codes: list[str]) -> dict[str, dict]:
+        """用腾讯批量实时快照接口一次拉取多只股票当日 OHLC/昨收/成交量（~60 只/批，8 并发）。"""
+        import concurrent.futures
+        import requests
+
+        sym_to_ths: dict[str, str] = {}
+        for c in ths_codes:
+            sym = self._ths_to_tx_symbol(c)
+            if sym:
+                sym_to_ths[sym] = c
+        if not sym_to_ths:
+            return {}
+
+        syms = list(sym_to_ths.keys())
+        chunks = [syms[i:i + 60] for i in range(0, len(syms), 60)]
+
+        def _pull(chunk: list[str]) -> dict[str, dict]:
+            out: dict[str, dict] = {}
+            url = 'https://qt.gtimg.cn/q=' + ','.join(chunk)
+            r = requests.get(
+                url,
+                headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'},
+                timeout=15,
+            )
+            r.encoding = 'gbk'
+            for line in r.text.splitlines():
+                line = line.strip()
+                if not line.startswith('v_') or '="' not in line:
+                    continue
+                head, rest = line.split('="', 1)
+                sym = head[2:].strip()
+                ths_c = sym_to_ths.get(sym)
+                if not ths_c:
+                    continue
+                parts = rest.rstrip('";').split('~')
+                if len(parts) < 35:
+                    continue
+                try:
+                    close = float(parts[3])
+                    pre_close = float(parts[4])
+                    vol = float(parts[6])
+                    high = float(parts[33])
+                    low = float(parts[34])
+                    dt_raw = str(parts[30]).strip()
+                except (TypeError, ValueError):
+                    continue
+                if len(dt_raw) < 8 or not dt_raw[:8].isdigit():
+                    continue
+                date_str = f'{dt_raw[:4]}-{dt_raw[4:6]}-{dt_raw[6:8]}'
+                if close > 0 and pre_close > 0 and high > 0 and low > 0 and vol > 0:
+                    out[ths_c] = {
+                        'date': date_str,
+                        'close': close,
+                        'pre_close': pre_close,
+                        'high': high,
+                        'low': low,
+                    }
+            return out
+
+        merged: dict[str, dict] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            for part in ex.map(_pull, chunks):
+                merged.update(part)
+        return merged
+
+    def _fast_patch_today_klines(self) -> None:
+        """当日收盘增量加速：对停留在 T-1 的成分股用腾讯批量快照补齐今日 1 天 K 线与后复权。
+
+        除权除息校验：对比今日快照昨收 pre_close 与缓存 T-1 收盘价；若存在差异（当日除权除息）
+        或缺少后复权基准，跳过快照补点，交由下方少量个股精准走 thsdk 重拉，确保 0 误差。
+        """
+        srv = self.srv
+        if not all(hasattr(srv, fn) for fn in (
+            '_latest_trading_date', '_prev_trading_date', 'load_cons',
+            '_load_raw_cache', 'load_adj_map', '_bulk_merge_cache', '_bulk_save_adj',
+        )):
+            return
+        now = self._now_fn().astimezone(TZ)
+        today = now.strftime('%Y-%m-%d')
+        latest = str(srv._latest_trading_date())[:10]
+        if latest != today or (now.hour * 60 + now.minute) < 15 * 60 + 10:
+            return
+        prev_td = str(srv._prev_trading_date(latest))[:10]
+
+        all_cons: dict[str, str] = {}
+        for code, _name, _future in INDEXES:
+            for c, n in srv.load_cons(code):
+                all_cons[c] = n
+
+        raw = srv._load_raw_cache()
+        adj_map = srv.load_adj_map(list(all_cons.keys()))
+        need_patch: list[str] = []
+        for c in all_cons:
+            rows = raw.get(c)
+            if rows and rows[-1].get('时间') == prev_td:
+                need_patch.append(c)
+
+        if need_patch:
+            t0 = time.monotonic()
+            quotes = self._fetch_tx_quotes_batch(need_patch)
+            kline_items = []
+            adj_items = []
+            ex_div_skipped = 0
+            for c in need_patch:
+                q = quotes.get(c)
+                if not q or q['date'] != today:
+                    continue
+                old_rows = raw.get(c)
+                if not old_rows:
+                    continue
+                try:
+                    old_close = float(old_rows[-1]['收盘价'])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                old_adj = (adj_map.get(c) or {}).get(prev_td)
+                # 除权除息判定：昨日收盘与今日交易所除权昨收不一致，不走快照估算，回退 thsdk
+                tol = max(0.015, old_close * 0.0005)
+                if old_adj is None or old_adj <= 0 or abs(q['pre_close'] - old_close) > tol:
+                    ex_div_skipped += 1
+                    continue
+                kline_items.append((
+                    c,
+                    all_cons[c],
+                    [{'时间': today, '收盘价': q['close'], '最高价': q['high'], '最低价': q['low']}],
+                ))
+                new_adj = round(float(old_adj) * (q['close'] / q['pre_close']), 4)
+                adj_items.append((c, [(today, new_adj)]))
+
+            if kline_items:
+                srv._bulk_merge_cache(kline_items)
+            if adj_items:
+                srv._bulk_save_adj(adj_items)
+            print(
+                f'[export] fast_patch {today}: patched={len(kline_items)}/{len(need_patch)} '
+                f'ex_div_fallback={ex_div_skipped} cost={time.monotonic() - t0:.2f}s',
+                flush=True,
+            )
+
+        # 对极少数未补齐的活跃股（当日除权除息、短期复牌或缓存落后多日）走 thsdk 精准补拉，
+        # 跳过长期停牌/退市股（落后 >= STALE_SKIP_TRADE_DAYS）避免 30s 超时空等。
+        if not (hasattr(srv, 'pull_chunk') and hasattr(srv, 'pull_adj_chunk')):
+            return
+        raw_after = srv._load_raw_cache()
+        stale_limit = getattr(srv, 'STALE_SKIP_TRADE_DAYS', 20)
+        cal_days = srv._market_trade_dates() if hasattr(srv, '_market_trade_dates') else []
+        import bisect
+        remaining: list[tuple[str, str]] = []
+        for c, n in all_cons.items():
+            rows = raw_after.get(c)
+            if rows and rows[-1].get('时间', '') >= latest:
+                continue
+            if rows and cal_days:
+                gap = len(cal_days) - bisect.bisect_right(cal_days, rows[-1]['时间'])
+                if gap >= stale_limit:
+                    continue
+            remaining.append((c, n))
+
+        if remaining:
+            t1 = time.monotonic()
+            print(f'[export] thsdk fallback pull remaining={len(remaining)} codes', flush=True)
+            for i in range(0, len(remaining), 200):
+                chunk = remaining[i:i + 200]
+                res = srv.pull_chunk(chunk)
+                if res:
+                    srv._bulk_merge_cache([(c, all_cons[c], r) for c, r in res.items()])
+                    adj_res = srv.pull_adj_chunk([(c, all_cons[c]) for c in res])
+                    if adj_res:
+                        srv._bulk_save_adj(list(adj_res.items()))
+            print(f'[export] thsdk fallback done cost={time.monotonic() - t1:.2f}s', flush=True)
+
+    def _refresh_indexes(self, refresh_basis: bool, force: bool = False,
+                         basis_only: bool = False) -> None:
+        if basis_only:
+            has_parallel = hasattr(self.srv, 'refresh_all_basis')
+            if has_parallel:
+                self._attempt('basis', lambda: self.srv.refresh_all_basis(min_interval=0))
+            for code, _name, _future in INDEXES:
+                res = self._attempt(
+                    f'index {code}',
+                    lambda c=code, rb=(not has_parallel): self.srv.compute(
+                        c, force=False, refresh_basis=rb),
+                    keep=lambda r: isinstance(r, dict) and isinstance(r.get('days'), list))
+                if res is not None:
+                    self._results[f'index:{code}'] = res
+            return
+
+        if not force:
+            self._attempt('index_fast_patch', self._fast_patch_today_klines)
+
         for code, _name, _future in INDEXES:
             res = self._attempt(
                 f'index {code}',
-                lambda c=code, rb=refresh_basis: self.srv.compute(
-                    c, force=True, refresh_basis=rb),
+                lambda c=code, rb=refresh_basis, f=force: self.srv.compute(
+                    c, force=f, refresh_basis=rb),
                 keep=lambda r: isinstance(r, dict) and isinstance(r.get('days'), list))
             if res is not None:
                 self._results[f'index:{code}'] = res

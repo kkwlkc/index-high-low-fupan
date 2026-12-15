@@ -3,7 +3,7 @@ name: Daily Data Update
 on:
   schedule:
     # GitHub Actions cron 使用 UTC；以下均为北京时间（Asia/Shanghai）工作日
-    - cron: '20 7 * * 1-5'   # 15:20 收盘首轮：大盘 / 三指数 / 板块 / 成交额
+    - cron: '11 7 * * 1-5'   # 15:11 收盘首轮：大盘 / 三指数 / 板块 / 成交额
     - cron: '0 9 * * 1-5'    # 17:00 补齐收盘后延迟发布的股指期货远月合约基差
     - cron: '30 13 * * 1-5'  # 21:30 补齐当晚陆续发布的沪深京三市两融余额
   workflow_dispatch:
@@ -78,7 +78,7 @@ jobs:
             [ -z "$STAGE" ] && STAGE="all"
           else
             case "${EVENT_SCHEDULE}" in
-              "20 7 * * 1-5")  STAGE="close" ;;
+              "11 7 * * 1-5")  STAGE="close" ;;
               "0 9 * * 1-5")   STAGE="basis" ;;
               "30 13 * * 1-5") STAGE="margin" ;;
               *)               STAGE="all" ;;
